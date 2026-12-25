@@ -1,9 +1,12 @@
 import { assertAnalysisAllowed } from '../adapters/fairPlayGuard';
 import { loadBinary, type RemoteBinary } from './binaryLoader';
+import { hasSharedStorage } from './gm';
 import { LineCollector, parseInfoLine, type UciLine } from './uci';
 
 /** Stockfish 19 Lite, однопоточная сборка nmrugg/stockfish.js v19.0.2 (GPL-3.0). */
 const mirrors = (name: string) => [
+  // Сайт раздаёт движок сам: релизы GitHub не разрешают загрузку с чужих страниц.
+  ...(hasSharedStorage() ? [] : [new URL(`engine/${name}`, document.baseURI).href]),
   `https://github.com/nmrugg/stockfish.js/releases/download/v19.0.2/${name}`,
   // jsDelivr этот пакет не раздаёт (лимит 150 МБ), поэтому запасная копия лежит в репозитории.
   `https://raw.githubusercontent.com/AlibekS/chess-analysis/main/assets/engine/${name}`,
@@ -13,14 +16,18 @@ export const ENGINE_JS: RemoteBinary = {
   name: 'stockfish-19-lite-single.js',
   size: 28_360,
   sha256: '2ecba87750dc4dbd47085c1975610980f0cedba87ebab2e47a91f43ba5c3404c',
-  urls: mirrors('stockfish-19-lite-single.js'),
+  get urls() {
+    return mirrors(this.name);
+  },
 };
 
 export const ENGINE_WASM: RemoteBinary = {
   name: 'stockfish-19-lite-single.wasm',
   size: 1_845_971,
   sha256: 'ee4f115bdb2d32cadf96cada104a05b5ec257d7ad6f57582190b49bc71f096de',
-  urls: mirrors('stockfish-19-lite-single.wasm'),
+  get urls() {
+    return mirrors(this.name);
+  },
 };
 
 export const MULTI_PV = 3;
@@ -110,12 +117,7 @@ export class StockfishEngine {
     }
     try {
       engine.worker.postMessage({ cpcWasm: files.wasm });
-      engine.send('uci');
-      engine.send(`setoption name Hash value ${HASH_MB}`);
-      engine.send(`setoption name MultiPV value ${MULTI_PV}`);
-      engine.send('ucinewgame');
-      engine.send('isready');
-      await engine.waitFor((line) => line === 'readyok', INIT_TIMEOUT_MS);
+      await engine.initialize([`Hash value ${HASH_MB}`]);
       return engine;
     } catch (error) {
       engine.dispose();
@@ -123,6 +125,30 @@ export class StockfishEngine {
     } finally {
       URL.revokeObjectURL(url);
     }
+  }
+
+  /**
+   * Многопоточный движок для глубокого разбора одной позиции. Работает только на странице с
+   * Cross-Origin Isolation и загружается с неё же: потоки он создаёт сам по своему адресу.
+   */
+  static async createThreaded(threads: number): Promise<StockfishEngine> {
+    assertAnalysisAllowed();
+    const engine = new StockfishEngine(new Worker(new URL('engine/stockfish-19-lite.js', document.baseURI)));
+    try {
+      await engine.initialize([`Threads value ${threads}`, 'Hash value 256']);
+      return engine;
+    } catch (error) {
+      engine.dispose();
+      throw error;
+    }
+  }
+
+  private async initialize(options: string[]): Promise<void> {
+    this.send('uci');
+    for (const option of [...options, `MultiPV value ${MULTI_PV}`]) this.send(`setoption name ${option}`);
+    this.send('ucinewgame');
+    this.send('isready');
+    await this.waitFor((line) => line === 'readyok', INIT_TIMEOUT_MS);
   }
 
   /** Ставит позицию в очередь и возвращает линии MultiPV с точки зрения ходящей стороны. */

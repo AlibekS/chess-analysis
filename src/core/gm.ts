@@ -98,6 +98,10 @@ export async function requestJson(url: string, options: JsonRequest = {}): Promi
   });
 }
 
+/** Есть ли общее хранилище Tampermonkey: оно одно для Chess.com и сайта разбора. */
+export const hasSharedStorage = () =>
+  typeof GM_getValue !== 'undefined' && typeof GM_setValue !== 'undefined';
+
 export function readSetting<T>(key: string, fallback: T): T {
   if (typeof GM_getValue !== 'undefined') return GM_getValue(key, fallback);
   try {

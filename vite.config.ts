@@ -1,6 +1,8 @@
+import { cp } from 'node:fs/promises';
 import { defineConfig } from 'vitest/config';
 import type { Plugin } from 'vite';
 import monkey from 'vite-plugin-monkey';
+import { SITE_URL } from './src/core/site.ts';
 import pkg from './package.json' with { type: 'json' };
 
 /**
@@ -22,13 +24,24 @@ const REPO = 'AlibekS/chess-analysis';
 const SCRIPT_FILE = 'chess-pro-coach.user.js';
 const RAW_URL = `https://raw.githubusercontent.com/${REPO}/main/dist/${SCRIPT_FILE}`;
 
+/** Движок лежит в assets/engine: оттуда его берут и сайт, и запасная ссылка userscript. */
+const copyEngine = (): Plugin => ({
+  name: 'copy-engine',
+  closeBundle: () => cp('assets/engine', 'dist-pages/engine', { recursive: true }),
+});
+
 export default defineConfig(({ mode }) => ({
-  build: { outDir: 'dist', emptyOutDir: true },
+  // --mode pages собирает сайт, обычный режим собирает userscript.
+  base: mode === 'pages' ? './' : '/',
+  publicDir: mode === 'pages' ? 'public' : false,
+  build: { outDir: mode === 'pages' ? 'dist-pages' : 'dist', emptyOutDir: true },
   worker: { format: 'iife', plugins: () => [ortInWorker()] },
   plugins:
     mode === 'test'
       ? []
-      : [
+      : mode === 'pages'
+        ? [copyEngine()]
+        : [
           monkey({
             entry: 'src/main.userscript.tsx',
             userscript: {
@@ -36,7 +49,7 @@ export default defineConfig(({ mode }) => ({
               namespace: `https://github.com/${REPO}`,
               version: pkg.version,
               description: pkg.description,
-              match: ['https://www.chess.com/*'],
+              match: ['https://www.chess.com/*', `${SITE_URL}*`],
               grant: ['GM_xmlhttpRequest', 'GM_getValue', 'GM_setValue', 'unsafeWindow'],
               connect: [
                 'github.com',

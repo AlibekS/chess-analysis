@@ -6,7 +6,9 @@ import { askCoach, isLlmReady, NO_LLM } from '../core/byokLlm';
 import { coachList, loadChoice, saveChoice } from '../core/coaches';
 import { compareWithBest, explainMove, formatLine } from '../core/explainerRu';
 import { readSetting, writeSetting } from '../core/gm';
+import { loadNicks, ownSide, saveNicks } from '../core/library';
 import type { AnalysisSession, SessionState } from '../core/session';
+import { plural } from '../core/russian';
 import { isSpeechSupported, speak, stopSpeaking } from '../core/speech';
 import type { StoredCoach } from '../core/storage';
 import type { AnalyzedMove, DepthProfile, GameRecord } from '../core/types';
@@ -47,6 +49,7 @@ function isRepetition(game: GameRecord, ply: number): boolean {
 
 function loadKeys(): UserKeys {
   return {
+    nicks: loadNicks(),
     lichessToken: readSetting('lichessToken', ''),
     llm: { ...NO_LLM, ...readSetting<Partial<UserKeys['llm']>>('llm', {}) },
   };
@@ -100,6 +103,9 @@ function coachMessage(state: SessionState, verdict: Verdict): string {
     case 'pro':
       return 'Смотрю, что сыграли бы любители и где легко ошибиться.';
     case 'done':
+      if (state.savedProfile) {
+        return `Открыт сохранённый разбор: ${PROFILES[state.savedProfile].labelRu.toLowerCase()}. Выберите ход в списке или листайте кнопками внизу.`;
+      }
       return 'Разбор готов. Выберите ход в списке или листайте кнопками внизу.';
     case 'stopped':
       return 'Разбор остановлен. Посчитанные ходы остались в списке.';
@@ -134,7 +140,14 @@ export interface ShadowPanelProps {
   onShowPly: (game: GameRecord, ply: number) => void;
   /** Нарисовать пометки или вариант поверх доски. */
   onScene: (scene: BoardScene | null) => void;
-  onClose: () => void;
+  /** Кто внизу доски; null, если доски нет. */
+  bottomSide: () => 'w' | 'b' | null;
+  /** Ход, на котором открыть разбор. */
+  initialPly?: number | null;
+  /** Открыть партию на сайте разбора. */
+  onOpenSite?: (game: GameRecord) => void;
+  /** Без обработчика панель встроена в страницу сайта и не закрывается. */
+  onClose?: () => void;
 }
 
 export function ShadowPanel({
@@ -144,8 +157,12 @@ export function ShadowPanel({
   harvested,
   onShowPly,
   onScene,
+  bottomSide,
+  initialPly = null,
+  onOpenSite,
   onClose,
 }: ShadowPanelProps) {
+  const isDocked = onClose === undefined;
   const [state, setState] = useState(session.state);
   const [profile, setProfile] = useState<DepthProfile>(() => {
     const saved = readSetting<string>('depthProfile', 'standard');
@@ -166,11 +183,16 @@ export function ShadowPanel({
 
   useEffect(() => session.subscribe(() => setState(session.state)), [session]);
 
-  const analyse = (game: GameRecord) => {
-    setSelectedPly(null);
+  const analyse = (game: GameRecord, recompute = false) => {
+    setSelectedPly(initialPly);
     setManual(false);
     setCaptureError(null);
-    void session.start(game, { profile, lichessToken: keys.lichessToken });
+    void session.start(game, {
+      profile,
+      lichessToken: keys.lichessToken,
+      ownSide: ownSide(game, keys.nicks, bottomSide()),
+      recompute,
+    });
   };
 
   const analysePage = () => {
@@ -347,8 +369,8 @@ export function ShadowPanel({
 
   return (
     <div
-      class="panel"
-      role="dialog"
+      class={isDocked ? 'panel docked' : 'panel'}
+      role={isDocked ? 'region' : 'dialog'}
       aria-label="Pro-разбор партии"
       tabIndex={-1}
       ref={panel}
@@ -395,9 +417,22 @@ export function ShadowPanel({
             {voice ? '🔊' : '🔇'}
           </button>
         )}
-        <button type="button" class="icon-button" aria-label="Закрыть" onClick={onClose}>
-          ×
-        </button>
+        {onOpenSite && game && (
+          <button
+            type="button"
+            class="icon-button"
+            aria-label="Открыть полный разбор"
+            title="Открыть полный разбор на весь экран"
+            onClick={() => onOpenSite(game)}
+          >
+            ⛶
+          </button>
+        )}
+        {onClose && (
+          <button type="button" class="icon-button" aria-label="Закрыть" onClick={onClose}>
+            ×
+          </button>
+        )}
       </header>
 
       {isMenuOpen && (
@@ -518,6 +553,14 @@ export function ShadowPanel({
             }
           />
         )}
+        {state.findsSaved > 0 && selected === null && (
+          <section class="card found">
+            <p>
+              {plural(state.findsSaved, 'Находка сохранена', 'Находки сохранены', 'Находки сохранены')} в
+              коллекцию: {state.findsSaved}
+            </p>
+          </section>
+        )}
         <ProMetricsCard
           move={selected}
           elo={elo}
@@ -574,14 +617,16 @@ export function ShadowPanel({
         {verdict.allowed && !busy && (
           <div class="row">
             {game && (
-              <button type="button" class="button" onClick={() => analyse(game)}>
+              <button type="button" class="button" onClick={() => analyse(game, true)}>
                 Пересчитать
               </button>
             )}
-            <button type="button" class="button" onClick={analysePage}>
-              Партия со страницы
-            </button>
-            {!manual && (
+            {!isDocked && (
+              <button type="button" class="button" onClick={analysePage}>
+                Партия со страницы
+              </button>
+            )}
+            {!isDocked && !manual && (
               <button type="button" class="button" onClick={() => setManual(true)}>
                 Вставить PGN
               </button>
@@ -607,6 +652,7 @@ export function ShadowPanel({
             setKeys(next);
             writeSetting('lichessToken', next.lichessToken);
             writeSetting('llm', next.llm);
+            saveNicks(next.nicks);
           }}
         />
       </div>

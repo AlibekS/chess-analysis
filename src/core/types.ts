@@ -102,6 +102,8 @@ export interface GameRecord {
   black: PlayerInfo;
   result: GameResult;
   timeControl: string | null;
+  /** Дата партии в виде ГГГГ-ММ-ДД. */
+  date: string | null;
   initialFen: string;
   moves: GameMove[];
 }

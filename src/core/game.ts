@@ -25,6 +25,19 @@ function parseClock(comment: string | undefined): number | null {
   return m ? Number(m[1]) * 3600 + Number(m[2]) * 60 + Number(m[3]) : null;
 }
 
+const clockComment = (seconds: number) => {
+  const pad = (value: number) => String(value).padStart(2, '0');
+  const whole = Math.floor(seconds);
+  const tenths = Math.round((seconds - whole) * 10);
+  const time = `${Math.floor(whole / 3600)}:${pad(Math.floor(whole / 60) % 60)}:${pad(whole % 60)}`;
+  return `[%clk ${time}${tenths > 0 && tenths < 10 ? `.${tenths}` : ''}]`;
+};
+
+function parseDate(headers: Record<string, string>): string | null {
+  const match = (headers.UTCDate ?? headers.Date ?? '').match(/^(\d{4})[.-](\d{2})[.-](\d{2})$/);
+  return match ? `${match[1]}-${match[2]}-${match[3]}` : null;
+}
+
 function assertStandardChess(variant: string | undefined): void {
   if (variant && !/^(standard|chess|from position)$/i.test(variant.trim())) {
     throw new UnsupportedVariantError(
@@ -33,11 +46,7 @@ function assertStandardChess(variant: string | undefined): void {
   }
 }
 
-function toRecord(
-  chess: Chess,
-  source: GameRecord['source'],
-  clocks: (number | null)[] | null,
-): GameRecord {
+function toRecord(chess: Chess, source: GameRecord['source']): GameRecord {
   const headers = chess.getHeaders();
   const comments = new Map(chess.getComments().map((c) => [c.fen, c.comment]));
   const history = chess.history({ verbose: true });
@@ -50,7 +59,7 @@ function toRecord(
     san: move.san,
     fenBefore: move.before,
     fenAfter: move.after,
-    clockSec: clocks ? (clocks[i] ?? null) : parseClock(comments.get(move.after)),
+    clockSec: parseClock(comments.get(move.after)),
   }));
 
   const name = (value: string | undefined, fallback: string) =>
@@ -62,6 +71,7 @@ function toRecord(
     black: { name: name(headers.Black, 'Чёрные'), rating: parseRating(headers.BlackElo) },
     result: normalizeResult(headers.Result),
     timeControl: headers.TimeControl && headers.TimeControl !== '?' ? headers.TimeControl : null,
+    date: parseDate(headers),
     initialFen: moves[0]!.fenBefore,
     moves,
   };
@@ -77,7 +87,7 @@ export function gameFromPgn(pgn: string, source: GameRecord['source'] = 'pgn'): 
   } catch {
     throw new GameParseError('Не удалось прочитать PGN: проверьте, что запись скопирована целиком.');
   }
-  return toRecord(chess, source, null);
+  return toRecord(chess, source);
 }
 
 export interface MoveListInput {
@@ -96,10 +106,13 @@ export function gameFromMoves({ source, moves, headers, clocksSec }: MoveListInp
   let chess: Chess;
   try {
     chess = new Chess(fen);
-    for (const move of moves) {
+    moves.forEach((move, i) => {
       const uci = move.match(UCI);
       chess.move(uci ? { from: uci[1]!, to: uci[2]!, promotion: uci[3] } : move);
-    }
+      // Часы хранятся в самом PGN, поэтому переживают историю, экспорт и передачу на сайт.
+      const clock = clocksSec?.[i];
+      if (clock !== null && clock !== undefined) chess.setComment(clockComment(clock));
+    });
   } catch {
     throw new GameParseError('Список ходов на странице прочитан не полностью.');
   }
@@ -108,5 +121,5 @@ export function gameFromMoves({ source, moves, headers, clocksSec }: MoveListInp
       chess.setHeader(key, String(value));
     }
   }
-  return toRecord(chess, source, clocksSec ?? null);
+  return toRecord(chess, source);
 }

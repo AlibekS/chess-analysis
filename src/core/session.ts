@@ -1,10 +1,12 @@
-import { FairPlayError } from '../adapters/fairPlayGuard';
+import { assertAnalysisAllowed, FairPlayError } from '../adapters/fairPlayGuard';
 import { analyzeGame } from './gameAnalyzer';
+import { gameIdOf, saveFinds, saveReview, type StoredReview } from './library';
 import { LichessExplorer } from './lichessExplorer';
 import { MaiaEngine } from './maiaWorker';
 import { findOpening, type Opening } from './openingBook';
 import { analyzePro } from './proAnalyzer';
 import { loadEngineFiles, StockfishEngine } from './stockfishWorker';
+import { getReview } from './storage';
 import type { AnalyzedMove, BySide, DepthProfile, GameRecord } from './types';
 
 export type SessionStatus =
@@ -21,6 +23,10 @@ export interface StartOptions {
   profile: DepthProfile;
   /** Личный токен Lichess для статистики дебютов; пустая строка отключает источник. */
   lichessToken: string;
+  /** Чьи блестящие ходы сохранять в коллекцию; null: ничьи. */
+  ownSide?: 'w' | 'b' | null;
+  /** Посчитать заново, даже если разбор есть в истории. */
+  recompute?: boolean;
 }
 
 export interface SessionState {
@@ -36,6 +42,10 @@ export interface SessionState {
   error: string | null;
   /** Разбор закончен, но часть данных недоступна (например, Maia не загрузилась). */
   notice: string | null;
+  /** Разбор открыт из истории без пересчёта: с какой глубиной он сделан. */
+  savedProfile: DepthProfile | null;
+  /** Сколько находок этой партии попало в коллекцию. */
+  findsSaved: number;
 }
 
 const IDLE: SessionState = {
@@ -48,6 +58,8 @@ const IDLE: SessionState = {
   progress: 0,
   error: null,
   notice: null,
+  savedProfile: null,
+  findsSaved: 0,
 };
 
 /** Несколько однопоточных движков считают разные участки партии. SharedArrayBuffer не нужен. */
@@ -80,7 +92,10 @@ export class AnalysisSession {
     return this.controller !== null;
   }
 
-  async start(game: GameRecord, { profile, lichessToken }: StartOptions): Promise<void> {
+  async start(
+    game: GameRecord,
+    { profile, lichessToken, ownSide = null, recompute = false }: StartOptions,
+  ): Promise<void> {
     this.stop();
     const controller = new AbortController();
     this.controller = controller;
@@ -92,14 +107,25 @@ export class AnalysisSession {
     this.patch({ ...IDLE, status: 'loading', game, opening, moves: game.moves.map(() => null) });
 
     const engines: StockfishEngine[] = [];
-    // Maia грузится параллельно со Stockfish и не задерживает его; завершается по signal.
-    let maiaProgress = 0;
-    const maiaLoading = MaiaEngine.create(signal, (progress) => {
-      maiaProgress = progress;
-      if (this.state.status === 'loading-maia') patch({ progress });
-    });
-    maiaLoading.catch(() => undefined);
+    const id = gameIdOf(game);
     try {
+      assertAnalysisAllowed();
+      const saved = recompute ? undefined : await getReview(id).catch(() => undefined);
+      signal.throwIfAborted();
+      if (saved) {
+        const { moves, accuracy, ratings } = saved;
+        patch({ status: 'done', progress: 1, moves, accuracy, ratings, savedProfile: saved.profile });
+        patch({ findsSaved: await saveFinds(saved, ownSide).catch(() => 0) });
+        return;
+      }
+
+      // Maia грузится параллельно со Stockfish и не задерживает его; завершается по signal.
+      let maiaProgress = 0;
+      const maiaLoading = MaiaEngine.create(signal, (progress) => {
+        maiaProgress = progress;
+        if (this.state.status === 'loading-maia') patch({ progress });
+      });
+      maiaLoading.catch(() => undefined);
       const files = await loadEngineFiles((progress) => patch({ progress }));
       signal.throwIfAborted();
       const count = engineCount(navigator.hardwareConcurrency || 2, game.moves.length + 1);
@@ -145,6 +171,19 @@ export class AnalysisSession {
         onProgress: (progress) => patch({ progress }),
       });
       patch({ status: 'done', progress: 1, ...pro, notice: notice ?? explorer?.problem ?? null });
+      // Разбор без Maia не запоминаем: в следующий раз он может получиться полным.
+      if (maia) {
+        const review: StoredReview = {
+          id,
+          savedAt: Date.now(),
+          profile,
+          game,
+          opening,
+          accuracy: base.accuracy,
+          ...pro,
+        };
+        patch({ findsSaved: await saveReview(review, ownSide).catch(() => 0) });
+      }
     } catch (error) {
       if (signal.aborted) patch({ status: 'stopped' });
       else if (error instanceof FairPlayError) patch({ status: 'stopped', error: error.message });

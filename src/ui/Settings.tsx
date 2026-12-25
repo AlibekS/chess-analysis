@@ -1,9 +1,12 @@
 import { useState } from 'preact/hooks';
+import { NO_NICKS, type Nicks } from '../core/library';
+import { DataTransfer } from './DataTransfer';
 import { LLM_DEFAULTS, type LlmProvider, type LlmSettings } from '../core/byokLlm';
 
 export interface UserKeys {
   lichessToken: string;
   llm: LlmSettings;
+  nicks: Nicks;
 }
 
 interface SettingsProps {
@@ -20,6 +23,7 @@ export function Settings({ keys, onSave }: SettingsProps) {
     setSaved(false);
   };
   const { llm } = draft;
+  const nicks = { ...NO_NICKS, ...draft.nicks };
   const defaults = llm.provider === 'none' ? null : LLM_DEFAULTS[llm.provider];
 
   return (
@@ -30,15 +34,34 @@ export function Settings({ keys, onSave }: SettingsProps) {
         onSubmit={(event) => {
           event.preventDefault();
           onSave({
+            nicks: { chesscom: nicks.chesscom.trim(), lichess: nicks.lichess.trim() },
             lichessToken: draft.lichessToken.trim(),
             llm: { ...llm, apiKey: llm.apiKey.trim(), model: llm.model.trim() || (defaults?.model ?? '') },
           });
           setSaved(true);
         }}
       >
+        <label for="cpc-nick-cc">Мой ник на Chess.com</label>
+        <input
+          id="cpc-nick-cc"
+          autocomplete="off"
+          spellcheck={false}
+          value={nicks.chesscom}
+          onInput={(event) => edit({ nicks: { ...nicks, chesscom: event.currentTarget.value } })}
+        />
+        <label for="cpc-nick-li">Мой ник на Lichess</label>
+        <input
+          id="cpc-nick-li"
+          autocomplete="off"
+          spellcheck={false}
+          value={nicks.lichess}
+          onInput={(event) => edit({ nicks: { ...nicks, lichess: event.currentTarget.value } })}
+        />
+        <p class="muted small">По нику в коллекцию попадают только ваши блестящие ходы.</p>
+
         <label for="cpc-token">Токен Lichess (необязательно)</label>
         <p class="muted small">
-          С ним проценты в дебюте уточняются по реальным партиям Lichess. Создайте на сайте Lichess
+          С ним виден список партий Lichess, а проценты в дебюте уточняются по реальным партиям. Создайте на сайте Lichess
           личный токен без единой галочки прав.
         </p>
         <input
@@ -93,11 +116,12 @@ export function Settings({ keys, onSave }: SettingsProps) {
             />
           </>
         )}
-        <p class="muted small">Ключи хранятся только в вашем браузере, в настройках Tampermonkey.</p>
+        <p class="muted small">Ключи хранятся только в вашем браузере.</p>
         <button type="submit" class="button">
           {saved ? 'Сохранено' : 'Сохранить'}
         </button>
       </form>
+      <DataTransfer />
     </details>
   );
 }

@@ -676,3 +676,21 @@ table.summary {
   width: 20px;
   height: 20px;
 }
+
+.found {
+  border-color: #6d4a94;
+}
+
+.found p {
+  margin: 0;
+}
+
+.transfer h3 {
+  margin-top: 0;
+}
+
+.settings .transfer {
+  margin-top: 14px;
+  padding-top: 12px;
+  border-top: 1px solid var(--line);
+}

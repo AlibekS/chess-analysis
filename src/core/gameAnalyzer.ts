@@ -72,7 +72,7 @@ function pvToSan(fen: string, pv: string[]): string[] {
   return san;
 }
 
-function toEngineLine(raw: UciLine, fen: string): EngineLine {
+export function toEngineLine(raw: UciLine, fen: string): EngineLine {
   const pvSan = pvToSan(fen, raw.pv);
   return {
     multipv: raw.multipv,

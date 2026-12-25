@@ -1,9 +1,12 @@
 import { render } from 'preact';
 import { captureGame, mountLauncher, showPlyOnBoard } from './adapters/chesscomDom';
 import { harvestCoaches } from './adapters/coachHarvester';
-import { parsePage } from './adapters/chesscomPage';
+import { parsePage, SELECTORS } from './adapters/chesscomPage';
 import { getVerdict, pollFairPlay, releaseActiveMark } from './adapters/fairPlayGuard';
+import { syncSharedFinds } from './core/library';
 import { AnalysisSession } from './core/session';
+import { handoffUrl, isSiteHost } from './core/site';
+import { connectSite, shareReview } from './core/siteBridge';
 import { getCoaches, type StoredCoach } from './core/storage';
 import { BoardLayer } from './ui/BoardLayer';
 import { LauncherButton, ShadowPanel } from './ui/ShadowPanel';
@@ -68,11 +71,21 @@ function renderPanel(): void {
         }}
         harvested={harvested}
         onScene={(scene) => boardLayer.show(getVerdict().allowed ? scene : null)}
+        bottomSide={bottomSide}
+        onOpenSite={(game) => {
+          shareReview(session.state);
+          window.open(handoffUrl(game, bottomSide() ?? 'w'), '_blank', 'noopener');
+        }}
         onClose={close}
       />
     ) : null,
     panel.root,
   );
+}
+
+function bottomSide(): 'w' | 'b' | null {
+  const board = document.querySelector(SELECTORS.board);
+  return board && (board.classList.contains('flipped') ? 'b' : 'w');
 }
 
 function open(): void {
@@ -113,12 +126,19 @@ function update(): void {
   }
 }
 
-render(<LauncherButton onOpen={open} />, launcher.root);
-update();
-void loadCoaches();
-// Движок сам прерывает расчёт при начале партии: панель должна показать это без ожидания таймера.
-session.subscribe(() => {
-  if (session.state.status === 'stopped') update();
-});
-setInterval(update, POLL_MS);
-window.addEventListener('pagehide', releaseActiveMark);
+function startOnChessCom(): void {
+  render(<LauncherButton onOpen={open} />, launcher.root);
+  update();
+  void loadCoaches();
+  void syncSharedFinds().catch(() => undefined);
+  // Движок сам прерывает расчёт при начале партии: панель должна показать это без ожидания таймера.
+  session.subscribe(() => {
+    if (session.state.status === 'stopped') update();
+  });
+  setInterval(update, POLL_MS);
+  window.addEventListener('pagehide', releaseActiveMark);
+}
+
+// На сайте разбора скрипт нужен только для обмена данными с Chess.com.
+if (isSiteHost()) void connectSite();
+else startOnChessCom();
