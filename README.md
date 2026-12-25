@@ -43,5 +43,6 @@ npm run build:userscript
 
 Если Chess.com изменит вёрстку, селекторы правятся в одном месте: `src/adapters/chesscomPage.ts`.
 
-Движок [Stockfish.js](https://github.com/nmrugg/stockfish.js) распространяется по лицензии GPL-3.0; он не
-входит в скрипт, а скачивается отдельно со сверкой SHA-256.
+Движок [Stockfish.js](https://github.com/nmrugg/stockfish.js) распространяется по лицензии GPL-3.0
+(`assets/engine/LICENSE.txt`). Он не входит в скрипт, а скачивается отдельно со сверкой SHA-256: из релиза
+Stockfish.js, а при сбое из копии в `assets/engine/`.

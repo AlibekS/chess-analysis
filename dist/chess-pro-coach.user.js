@@ -4255,7 +4255,7 @@
 			return [...this.byDepth.get(depth)?.values() ?? []].sort((a, b) => a.multipv - b.multipv);
 		}
 	};
-	var mirrors = (name) => [`https://github.com/nmrugg/stockfish.js/releases/download/v19.0.2/${name}`, `https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/${name}`];
+	var mirrors = (name) => [`https://github.com/nmrugg/stockfish.js/releases/download/v19.0.2/${name}`, `https://raw.githubusercontent.com/AlibekS/chess-analysis/main/assets/engine/${name}`];
 	var ENGINE_JS = {
 		name: "stockfish-19-lite-single.js",
 		size: 28360,

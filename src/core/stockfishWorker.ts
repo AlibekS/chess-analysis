@@ -5,7 +5,8 @@ import { LineCollector, parseInfoLine, type UciLine } from './uci';
 /** Stockfish 19 Lite, однопоточная сборка nmrugg/stockfish.js v19.0.2 (GPL-3.0). */
 const mirrors = (name: string) => [
   `https://github.com/nmrugg/stockfish.js/releases/download/v19.0.2/${name}`,
-  `https://cdn.jsdelivr.net/npm/stockfish@19.0.2/bin/${name}`,
+  // jsDelivr этот пакет не раздаёт (лимит 150 МБ), поэтому запасная копия лежит в репозитории.
+  `https://raw.githubusercontent.com/AlibekS/chess-analysis/main/assets/engine/${name}`,
 ];
 
 export const ENGINE_JS: RemoteBinary = {
