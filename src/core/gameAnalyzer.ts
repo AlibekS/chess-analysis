@@ -8,7 +8,7 @@ import type {
   EngineMoveAnalysis,
   GameMove,
   GameRecord,
-  SideAccuracy,
+  BySide,
 } from './types';
 import type { UciLine } from './uci';
 
@@ -38,7 +38,9 @@ export interface PositionEngine {
 
 export interface GameAnalysis {
   moves: EngineMoveAnalysis[];
-  accuracy: SideAccuracy;
+  accuracy: BySide;
+  /** Линии движка в каждой позиции партии (на одну больше, чем ходов). */
+  positions: UciLine[][];
 }
 
 export interface AnalyzeOptions {
@@ -202,7 +204,11 @@ export async function analyzeGame(
     const win = winPctFromScore(lines![0]!);
     return color === 'w' ? win : 100 - win;
   });
-  return { moves: result, accuracy: gameAccuracy(whiteWin, result) };
+  return {
+    moves: result,
+    accuracy: gameAccuracy(whiteWin, result),
+    positions: positions as UciLine[][],
+  };
 }
 
 const opposite = (color: 'w' | 'b') => (color === 'w' ? 'b' : 'w');

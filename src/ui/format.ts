@@ -25,12 +25,27 @@ export function formatClock(seconds: number): string {
     : `${minutes}:${pad(whole % 60)}${tenths}`;
 }
 
-/** Короткая фактическая реплика этапа 1. Развёрнутые пояснения появятся на этапе 3. */
+/** «12. » для хода белых, «12… » для хода чёрных. */
+export function moveNumber(move: Pick<EngineMoveAnalysis, 'fenBefore' | 'color'>): string {
+  return `${move.fenBefore.split(' ')[5]}${move.color === 'w' ? '. ' : '… '}`;
+}
+
+/** Короткая фактическая реплика. Развёрнутые пояснения появятся на этапе 3. */
 export function describeMove(move: EngineMoveAnalysis): string {
   if (move.evalAfter.mateIn === 0) return 'Мат! Партия завершена.';
   const best = `${move.bestSan} (${formatEval(move.linesBefore[0]!, move.color)})`;
   const isFirstLine = move.playedUci === move.bestUci;
   switch (move.badge) {
+    case 'trilliant':
+      return 'Триллиант! Единственный ход, который почти никто не находит.';
+    case 'brilliant':
+      return isFirstLine ? 'Блестяще! Это сильнейший ход.' : `Блестяще! Не уступает первой линии ${best}.`;
+    case 'great':
+      return 'Замечательно! Единственный сильный ход в этой позиции.';
+    case 'book':
+      return 'Теоретический ход.';
+    case 'tricky':
+      return `Авантюрно! Объективно сильнее ${best}, но сопернику теперь легко ошибиться.`;
     case 'best':
       return isFirstLine
         ? 'Сильнейший ход: первая линия Stockfish.'

@@ -63,6 +63,12 @@ type CoachFields = 'detectedMotifs' | 'shortCommentRu' | 'detailedExplainRu';
 /** Часть MoveAnalysis, которую целиком даёт Stockfish. */
 export type EngineMoveAnalysis = Omit<MoveAnalysis, ProFields | CoachFields>;
 
+/** Метрики, которым нужна модель «как человек». */
+export type ProMetrics = Pick<MoveAnalysis, ProFields>;
+
+/** Ход после этапа 2. pro = null, пока Maia не посчитала позицию или если она недоступна. */
+export type AnalyzedMove = EngineMoveAnalysis & { pro: ProMetrics | null };
+
 export interface CoachProfile {
   id: string;
   nameRu: string;
@@ -102,7 +108,8 @@ export interface GameRecord {
 
 export type DepthProfile = 'fast' | 'standard' | 'deep';
 
-export interface SideAccuracy {
+/** Значение для каждой из сторон; null, если сторона не ходила. */
+export interface BySide {
   white: number | null;
   black: number | null;
 }

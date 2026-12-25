@@ -67,6 +67,8 @@ export interface SearchRequest {
   depth: number;
   movetimeMs: number;
   signal: AbortSignal;
+  /** Ограничить поиск этими ходами (не больше MULTI_PV, иначе часть останется без оценки). */
+  searchMoves?: string[];
 }
 
 export function abortError(): DOMException {
@@ -150,7 +152,8 @@ export class StockfishEngine {
     try {
       const moves = request.movesUci.length ? ` moves ${request.movesUci.join(' ')}` : '';
       this.send(`position fen ${request.initialFen}${moves}`);
-      this.send(`go depth ${request.depth} movetime ${request.movetimeMs}`);
+      const only = request.searchMoves?.length ? ` searchmoves ${request.searchMoves.join(' ')}` : '';
+      this.send(`go depth ${request.depth} movetime ${request.movetimeMs}${only}`);
       await this.waitFor((line) => {
         const info = parseInfoLine(line);
         if (info) collector.add(info);

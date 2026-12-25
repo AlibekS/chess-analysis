@@ -1,32 +1,68 @@
 import { FairPlayError } from '../adapters/fairPlayGuard';
 import { analyzeGame } from './gameAnalyzer';
+import { LichessExplorer } from './lichessExplorer';
+import { MaiaEngine } from './maiaWorker';
+import { findOpening, type Opening } from './openingBook';
+import { analyzePro } from './proAnalyzer';
 import { loadEngineFiles, StockfishEngine } from './stockfishWorker';
-import type { DepthProfile, EngineMoveAnalysis, GameRecord, SideAccuracy } from './types';
+import type { AnalyzedMove, BySide, DepthProfile, GameRecord } from './types';
 
-export type SessionStatus = 'idle' | 'loading' | 'analyzing' | 'done' | 'stopped' | 'error';
+export type SessionStatus =
+  | 'idle'
+  | 'loading'
+  | 'analyzing'
+  | 'loading-maia'
+  | 'pro'
+  | 'done'
+  | 'stopped'
+  | 'error';
+
+export interface StartOptions {
+  profile: DepthProfile;
+  /** Личный токен Lichess для статистики дебютов; пустая строка отключает источник. */
+  lichessToken: string;
+}
 
 export interface SessionState {
   status: SessionStatus;
   game: GameRecord | null;
-  moves: (EngineMoveAnalysis | null)[];
-  accuracy: SideAccuracy | null;
+  opening: Opening | null;
+  moves: (AnalyzedMove | null)[];
+  accuracy: BySide | null;
+  /** Рейтинг* за партию. */
+  ratings: BySide | null;
   /** 0..1: загрузка движка или доля проверенных позиций. */
   progress: number;
   error: string | null;
+  /** Разбор закончен, но часть данных недоступна (например, Maia не загрузилась). */
+  notice: string | null;
 }
 
 const IDLE: SessionState = {
   status: 'idle',
   game: null,
+  opening: null,
   moves: [],
   accuracy: null,
+  ratings: null,
   progress: 0,
   error: null,
+  notice: null,
 };
 
 /** Несколько однопоточных движков считают разные участки партии. SharedArrayBuffer не нужен. */
 export function engineCount(cores: number, positions: number): number {
-  return Math.max(1, Math.min(6, cores - 1, Math.ceil(positions / 4)));
+  return Math.max(1, Math.min(6, cores, Math.ceil(positions / 4)));
+}
+
+/** Прерывает ожидание по сигналу; сама загрузка доходит до конца и остаётся в кэше. */
+function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const abort = () => reject(signal.reason as Error);
+    if (signal.aborted) abort();
+    signal.addEventListener('abort', abort, { once: true });
+    promise.then(resolve, reject);
+  });
 }
 
 /** Состояние одного разбора: запуск, прогресс, отмена. */
@@ -44,7 +80,7 @@ export class AnalysisSession {
     return this.controller !== null;
   }
 
-  async start(game: GameRecord, profile: DepthProfile): Promise<void> {
+  async start(game: GameRecord, { profile, lichessToken }: StartOptions): Promise<void> {
     this.stop();
     const controller = new AbortController();
     this.controller = controller;
@@ -52,9 +88,17 @@ export class AnalysisSession {
     const patch = (change: Partial<SessionState>) => {
       if (this.controller === controller) this.patch(change);
     };
-    this.patch({ ...IDLE, status: 'loading', game, moves: game.moves.map(() => null) });
+    const opening = findOpening(game);
+    this.patch({ ...IDLE, status: 'loading', game, opening, moves: game.moves.map(() => null) });
 
     const engines: StockfishEngine[] = [];
+    // Maia грузится параллельно со Stockfish и не задерживает его; завершается по signal.
+    let maiaProgress = 0;
+    const maiaLoading = MaiaEngine.create(signal, (progress) => {
+      maiaProgress = progress;
+      if (this.state.status === 'loading-maia') patch({ progress });
+    });
+    maiaLoading.catch(() => undefined);
     try {
       const files = await loadEngineFiles((progress) => patch({ progress }));
       signal.throwIfAborted();
@@ -68,12 +112,39 @@ export class AnalysisSession {
       signal.throwIfAborted();
 
       patch({ status: 'analyzing', progress: 0 });
-      const { moves, accuracy } = await analyzeGame(game, engines, {
+      const base = await analyzeGame(game, engines, {
         profile,
         signal,
-        onProgress: (done, total, partial) => patch({ progress: done / total, moves: partial }),
+        onProgress: (done, total, partial) =>
+          patch({
+            progress: done / total,
+            moves: partial.map((move) => move && { ...move, pro: null }),
+          }),
       });
-      patch({ status: 'done', progress: 1, moves, accuracy });
+      patch({
+        status: 'loading-maia',
+        progress: maiaProgress,
+        accuracy: base.accuracy,
+        moves: base.moves.map((move) => ({ ...move, pro: null })),
+      });
+
+      let notice: string | null = null;
+      const maia = await abortable(maiaLoading, signal).catch((error: Error) => {
+        if (signal.aborted || error instanceof FairPlayError) throw error;
+        notice = `Модель «как человек» недоступна: ${error.message.replace(/\.?$/, ".")} Pro-метрик в этом разборе нет.`;
+        return null;
+      });
+      const explorer = lichessToken ? new LichessExplorer(lichessToken) : null;
+      patch({ status: 'pro', progress: 0 });
+      const pro = await analyzePro(game, base, engines, {
+        profile,
+        signal,
+        opening,
+        human: maia,
+        explorer,
+        onProgress: (progress) => patch({ progress }),
+      });
+      patch({ status: 'done', progress: 1, ...pro, notice: notice ?? explorer?.problem ?? null });
     } catch (error) {
       if (signal.aborted) patch({ status: 'stopped' });
       else if (error instanceof FairPlayError) patch({ status: 'stopped', error: error.message });

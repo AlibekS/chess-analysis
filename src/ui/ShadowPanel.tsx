@@ -6,7 +6,11 @@ import { readSetting, writeSetting } from '../core/gm';
 import type { AnalysisSession, SessionState } from '../core/session';
 import type { DepthProfile, GameRecord } from '../core/types';
 import { CoachCard, davidPortrait } from './CoachCard';
+import { playerElo } from '../core/proAnalyzer';
+import { EvalGraph } from './EvalGraph';
 import { MoveList } from './MoveList';
+import { ProMetricsCard } from './ProMetricsCard';
+import { Settings } from './Settings';
 import { Summary } from './Summary';
 
 export function LauncherButton({ onOpen }: { onOpen: () => void }) {
@@ -52,6 +56,10 @@ function coachMessage(state: SessionState, verdict: Verdict): string {
       return 'Готовлю движок. При первом запуске он скачивается, дальше берётся из памяти браузера.';
     case 'analyzing':
       return 'Проверяю партию ход за ходом. Готовые ходы уже можно открывать.';
+    case 'loading-maia':
+      return 'Ходы проверены. Загружаю модель, которая играет как человек: это нужно один раз.';
+    case 'pro':
+      return 'Смотрю, что сыграли бы любители и где легко ошибиться.';
     case 'done':
       return 'Разбор готов. Выберите ход в списке или листайте стрелками ← и →.';
     case 'stopped':
@@ -61,6 +69,20 @@ function coachMessage(state: SessionState, verdict: Verdict): string {
     default:
       return 'Вставьте PGN, и я разберу партию.';
   }
+}
+
+const STAGE_RU: Partial<Record<SessionState['status'], string>> = {
+  loading: 'Загрузка Stockfish 19',
+  analyzing: 'Анализ партии',
+  'loading-maia': 'Загрузка Maia',
+  pro: 'Pro-метрики',
+};
+
+function proMessage(state: SessionState, isMoveSelected: boolean): string {
+  if (STAGE_RU[state.status]) return 'Появятся, когда закончится анализ.';
+  if (state.notice) return state.notice;
+  if (state.status !== 'done') return 'Посчитаются вместе с разбором партии.';
+  return isMoveSelected ? 'Для этого хода метрик нет.' : 'Выберите ход, чтобы увидеть метрики.';
 }
 
 export interface ShadowPanelProps {
@@ -76,6 +98,7 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
     const saved = readSetting<string>('depthProfile', 'standard');
     return saved in PROFILES ? (saved as DepthProfile) : 'standard';
   });
+  const [lichessToken, setLichessToken] = useState(() => readSetting('lichessToken', ''));
   const [selectedPly, setSelectedPly] = useState<number | null>(null);
   const [manual, setManual] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
@@ -87,7 +110,7 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
     setSelectedPly(null);
     setManual(false);
     setCaptureError(null);
-    void session.start(game, profile);
+    void session.start(game, { profile, lichessToken });
   };
 
   const analysePage = () => {
@@ -111,13 +134,18 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
   }, [verdict.allowed, state.status, manual]);
 
   const { game } = state;
-  const busy = state.status === 'loading' || state.status === 'analyzing';
+  const stage = STAGE_RU[state.status];
+  const busy = stage !== undefined;
   const index = selectedPly === null ? -1 : selectedPly - 1;
   const selected = state.moves[index] ?? null;
 
+  const keyPlies = state.moves.flatMap((move) => (move?.isKeyMoment ? [move.ply] : []));
+  const previousKey = keyPlies.findLast((ply) => ply < (selectedPly ?? 0));
+  const nextKey = keyPlies.find((ply) => ply > (selectedPly ?? 0));
+
   const onKeyDown = (event: KeyboardEvent) => {
     const target = event.target as HTMLElement;
-    if (!game || target.matches('textarea, select')) return;
+    if (!game || target.matches('textarea, select, input')) return;
     const last = game.moves.length;
     const current = selectedPly ?? 0;
     const next = {
@@ -125,7 +153,9 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
       ArrowRight: Math.min(last, current + 1),
       ArrowUp: 1,
       ArrowDown: last,
-    }[event.key];
+      // По расположению клавиши, чтобы работало и в русской раскладке.
+      KeyK: nextKey,
+    }[event.code];
     if (next === undefined) return;
     event.preventDefault();
     setSelectedPly(next);
@@ -180,8 +210,7 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
         {busy && (
           <section class="card">
             <span>
-              {state.status === 'loading' ? 'Загрузка Stockfish 19' : 'Анализ партии'}:{' '}
-              {Math.round(state.progress * 100)}%
+              {stage}: {Math.round(state.progress * 100)}%
             </span>
             <div
               class="progress"
@@ -234,14 +263,51 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
           />
         )}
 
-        <section class="card pro-stub">
-          <h3>Pro-метрики</h3>
-          <p>«Нашли бы», острота и рейтинг* появятся на этапе&nbsp;2.</p>
-        </section>
+        <ProMetricsCard
+          move={selected}
+          elo={game ? playerElo(game, selected?.color ?? 'w') : 0}
+          message={proMessage(state, selected !== null)}
+        />
 
         {game && (
           <>
-            <Summary game={game} moves={state.moves} accuracy={state.accuracy} />
+            {state.accuracy && (
+              <section class="card" aria-label="График партии">
+                {state.opening?.nameRu && (
+                  <p class="opening">
+                    {state.opening.nameRu} <span class="muted">{state.opening.eco}</span>
+                  </p>
+                )}
+                <EvalGraph moves={state.moves} selectedPly={selectedPly} onSelect={setSelectedPly} />
+                <div class="row key-moments">
+                  <button
+                    type="button"
+                    class="icon-button"
+                    aria-label="Предыдущий ключевой момент"
+                    disabled={previousKey === undefined}
+                    onClick={() => setSelectedPly(previousKey!)}
+                  >
+                    ◀
+                  </button>
+                  <span>Ключевые моменты: {keyPlies.length}</span>
+                  <button
+                    type="button"
+                    class="icon-button"
+                    aria-label="Следующий ключевой момент"
+                    disabled={nextKey === undefined}
+                    onClick={() => setSelectedPly(nextKey!)}
+                  >
+                    ▶
+                  </button>
+                </div>
+              </section>
+            )}
+            <Summary
+              game={game}
+              moves={state.moves}
+              accuracy={state.accuracy}
+              ratings={state.ratings}
+            />
             <MoveList
               moves={game.moves}
               analysis={state.moves}
@@ -250,6 +316,13 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
             />
           </>
         )}
+        <Settings
+          token={lichessToken}
+          onSave={(token) => {
+            setLichessToken(token);
+            writeSetting('lichessToken', token);
+          }}
+        />
       </div>
     </div>
   );

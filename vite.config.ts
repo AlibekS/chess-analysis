@@ -1,6 +1,22 @@
 import { defineConfig } from 'vitest/config';
+import type { Plugin } from 'vite';
 import monkey from 'vite-plugin-monkey';
 import pkg from './package.json' with { type: 'json' };
+
+/**
+ * onnxruntime-web ссылается на свой .wasm (15 МБ) через import.meta.url, и сборщик вшил бы его
+ * в скрипт. Байты мы передаём сами, а воркер классический, где import.meta недоступен.
+ */
+const ortInWorker = (): Plugin => ({
+  name: 'ort-in-worker',
+  enforce: 'pre',
+  transform(code, id) {
+    if (!id.includes('onnxruntime-web')) return null;
+    return code
+      .replaceAll('new URL("ort-wasm-simd-threaded.wasm",import.meta.url).href', '""')
+      .replaceAll('import.meta.url', 'self.location.href');
+  },
+});
 
 const REPO = 'AlibekS/chess-analysis';
 const SCRIPT_FILE = 'chess-pro-coach.user.js';
@@ -8,6 +24,7 @@ const RAW_URL = `https://raw.githubusercontent.com/${REPO}/main/dist/${SCRIPT_FI
 
 export default defineConfig(({ mode }) => ({
   build: { outDir: 'dist', emptyOutDir: true },
+  worker: { format: 'iife', plugins: () => [ortInWorker()] },
   plugins:
     mode === 'test'
       ? []
@@ -28,7 +45,7 @@ export default defineConfig(({ mode }) => ({
                 'githubusercontent.com',
                 'raw.githubusercontent.com',
                 'cdn.jsdelivr.net',
-                'explorer.lichess.ovh',
+                'explorer.lichess.org',
                 'api.chess.com',
                 'lichess.org',
               ],

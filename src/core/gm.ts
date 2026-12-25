@@ -8,7 +8,8 @@ interface GmResponse {
 interface GmRequest {
   method: 'GET';
   url: string;
-  responseType: 'arraybuffer';
+  headers?: Record<string, string>;
+  responseType: 'arraybuffer' | 'json';
   timeout: number;
   onload: (response: GmResponse) => void;
   onerror: () => void;
@@ -46,6 +47,36 @@ export async function downloadBinary(
       onerror: () => reject(new Error('сеть недоступна')),
       ontimeout: () => reject(new Error('истекло время ожидания')),
       onprogress: (event) => onProgress?.(event.loaded),
+    });
+  });
+}
+
+export interface JsonResponse {
+  status: number;
+  data: unknown;
+}
+
+/** GET с разбором JSON. Код ответа возвращается как есть; исключение только при сбое сети. */
+export async function requestJson(
+  url: string,
+  headers: Record<string, string>,
+  timeoutMs = 10_000,
+): Promise<JsonResponse> {
+  if (typeof GM_xmlhttpRequest === 'undefined') {
+    const response = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
+    return { status: response.status, data: response.ok ? await response.json() : null };
+  }
+  const request = GM_xmlhttpRequest;
+  return new Promise((resolve, reject) => {
+    request({
+      method: 'GET',
+      url,
+      headers,
+      responseType: 'json',
+      timeout: timeoutMs,
+      onload: ({ status, response }) => resolve({ status, data: response }),
+      onerror: () => reject(new Error('сеть недоступна')),
+      ontimeout: () => reject(new Error('истекло время ожидания')),
     });
   });
 }

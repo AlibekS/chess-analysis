@@ -137,7 +137,7 @@ describe('вспомогательное', () => {
   });
   it('число движков ограничено ядрами и длиной партии', () => {
     expect(engineCount(1, 80)).toBe(1);
-    expect(engineCount(4, 80)).toBe(3);
+    expect(engineCount(4, 80)).toBe(4);
     expect(engineCount(32, 80)).toBe(6);
     expect(engineCount(32, 5)).toBe(2);
   });

@@ -1,7 +1,7 @@
 import davidPortrait from '../../assets/coaches/david.png?inline';
 import type { EngineMoveAnalysis } from '../core/types';
 import { BadgeIcon } from './badges';
-import { describeMove, formatClock, formatEval } from './format';
+import { describeMove, formatClock, formatEval, moveNumber } from './format';
 
 export { davidPortrait };
 
@@ -23,8 +23,7 @@ export function CoachCard({ move, clockSec, message }: CoachCardProps) {
               <div class="bubble-head">
                 <BadgeIcon badge={move.badge} />
                 <span>
-                  {Number(move.fenBefore.split(' ')[5])}
-                  {move.color === 'w' ? '. ' : '… '}
+                  {moveNumber(move)}
                   {move.playedSan}
                 </span>
                 <span class="eval">{formatEval(move.evalAfter, move.color)}</span>
