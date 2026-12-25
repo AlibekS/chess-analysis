@@ -402,11 +402,11 @@ const isRare = (move: AnalyzedMove) =>
 function humanContext(move: AnalyzedMove, elo: number): string | null {
   const { pro } = move;
   if (!pro) return null;
-  const favourite = pro.amateurTopMoves[0]!;
+  const favourite = pro.amateurTopMoves[0];
   const parts = [`Так сыграли бы ${findShare(move)} игроков с рейтингом около ${elo}.`];
-  if (favourite.uci !== move.playedUci) {
+  if (favourite && favourite.uci !== move.playedUci) {
     parts.push(`Чаще всего здесь выбирают ${favourite.san} (${Math.round(favourite.probability * 100)}%).`);
-  } else if (isBad(move.badge)) {
+  } else if (favourite && isBad(move.badge)) {
     parts.push('Это типичная ошибка: рука сама тянется к этому ходу.');
   }
   if (pro.sharpness > 55) parts.push('Позиция критически острая: почти любой другой ход меняет результат.');
@@ -468,7 +468,9 @@ export function explainMove(input: ExplainInput): Explanation {
       best.pvSan.length > 1 && `Вариант: ${formatLine(move.fenBefore, best.pvSan)}.`,
     );
   } else if (move.evalAfter.pvSan.length > 1) {
-    add('Как продолжить', `Главный вариант: ${formatLine(move.fenBefore, best.pvSan)}.`);
+    // Линия до хода бывает оборвана на нём самом: тогда продолжение берём из следующей позиции.
+    const line = best.pvSan.length > 1 ? best.pvSan : [move.playedSan, ...move.evalAfter.pvSan];
+    add('Как продолжить', `Главный вариант: ${formatLine(move.fenBefore, line)}.`);
   }
   if (facts.replySan && move.evalAfter.mateIn !== 0) {
     const threat = pickMotifs(facts.reply, tone, 2);

@@ -7,7 +7,7 @@ import { findOpening, type Opening } from './openingBook';
 import { analyzePro } from './proAnalyzer';
 import { loadEngineFiles, StockfishEngine } from './stockfishWorker';
 import { getReview } from './storage';
-import type { AnalyzedMove, BySide, DepthProfile, GameRecord } from './types';
+import type { AnalyzedMove, BySide, DepthProfile, EngineMoveAnalysis, GameRecord } from './types';
 
 export type SessionStatus =
   | 'idle'
@@ -33,6 +33,8 @@ export interface SessionState {
   status: SessionStatus;
   game: GameRecord | null;
   opening: Opening | null;
+  /** Глубина, с которой посчитан показанный разбор. */
+  profile: DepthProfile;
   moves: (AnalyzedMove | null)[];
   accuracy: BySide | null;
   /** Рейтинг* за партию. */
@@ -42,8 +44,8 @@ export interface SessionState {
   error: string | null;
   /** Разбор закончен, но часть данных недоступна (например, Maia не загрузилась). */
   notice: string | null;
-  /** Разбор открыт из истории без пересчёта: с какой глубиной он сделан. */
-  savedProfile: DepthProfile | null;
+  /** Разбор открыт из истории без пересчёта. */
+  isSaved: boolean;
   /** Сколько находок этой партии попало в коллекцию. */
   findsSaved: number;
 }
@@ -52,19 +54,35 @@ const IDLE: SessionState = {
   status: 'idle',
   game: null,
   opening: null,
+  profile: 'standard',
   moves: [],
   accuracy: null,
   ratings: null,
   progress: 0,
   error: null,
   notice: null,
-  savedProfile: null,
+  isSaved: false,
   findsSaved: 0,
 };
 
 /** Несколько однопоточных движков считают разные участки партии. SharedArrayBuffer не нужен. */
 export function engineCount(cores: number, positions: number): number {
   return Math.max(1, Math.min(6, cores, Math.ceil(positions / 4)));
+}
+
+const shown = new WeakMap<EngineMoveAnalysis, AnalyzedMove>();
+
+/**
+ * Ход до Pro-прохода. Один и тот же посчитанный ход всегда даёт один и тот же объект: иначе на
+ * каждом шаге прогресса интерфейс считал бы его новым и заново говорил, щёлкал и пересчитывал.
+ */
+function withoutPro(move: EngineMoveAnalysis): AnalyzedMove {
+  let result = shown.get(move);
+  if (!result) {
+    result = { ...move, pro: null };
+    shown.set(move, result);
+  }
+  return result;
 }
 
 /** Прерывает ожидание по сигналу; сама загрузка доходит до конца и остаётся в кэше. */
@@ -104,7 +122,7 @@ export class AnalysisSession {
       if (this.controller === controller) this.patch(change);
     };
     const opening = findOpening(game);
-    this.patch({ ...IDLE, status: 'loading', game, opening, moves: game.moves.map(() => null) });
+    this.patch({ ...IDLE, status: 'loading', game, opening, profile, moves: game.moves.map(() => null) });
 
     const engines: StockfishEngine[] = [];
     const id = gameIdOf(game);
@@ -114,7 +132,7 @@ export class AnalysisSession {
       signal.throwIfAborted();
       if (saved) {
         const { moves, accuracy, ratings } = saved;
-        patch({ status: 'done', progress: 1, moves, accuracy, ratings, savedProfile: saved.profile });
+        patch({ status: 'done', progress: 1, moves, accuracy, ratings, profile: saved.profile, isSaved: true });
         patch({ findsSaved: await saveFinds(saved, ownSide).catch(() => 0) });
         return;
       }
@@ -144,14 +162,14 @@ export class AnalysisSession {
         onProgress: (done, total, partial) =>
           patch({
             progress: done / total,
-            moves: partial.map((move) => move && { ...move, pro: null }),
+            moves: partial.map((move) => move && withoutPro(move)),
           }),
       });
       patch({
         status: 'loading-maia',
         progress: maiaProgress,
         accuracy: base.accuracy,
-        moves: base.moves.map((move) => ({ ...move, pro: null })),
+        moves: base.moves.map(withoutPro),
       });
 
       let notice: string | null = null;

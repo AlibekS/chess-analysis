@@ -1,6 +1,7 @@
 import 'fake-indexeddb/auto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { isTrueSacrifice, staticExchange } from '../src/core/exchange';
+import { Board } from '../src/core/board';
+import { isTrueSacrifice } from '../src/core/exchange';
 import { gameFromPgn } from '../src/core/game';
 import { analyzeGame, type PositionEngine } from '../src/core/gameAnalyzer';
 import {
@@ -61,10 +62,11 @@ describe('кодирование Maia', () => {
 
 describe('жертвы', () => {
   it('размен на поле учитывает защиту и рентген', () => {
-    // Ладья бьёт защищённую пешку: −4.
-    expect(staticExchange('4k3/2p5/3p4/8/8/8/8/3RK3 w - - 0 1', 'd1', 'd6')).toBe(-4);
+    const exchange = (fen: string) => Board.fromFen(fen).exchange('d6', 'w');
+    // Ладья бьёт защищённую пешку: брать невыгодно.
+    expect(exchange('4k3/2p5/3p4/8/8/8/8/3RK3 w - - 0 1')).toBe(0);
     // Сдвоенные ладьи против одной защиты: пешка + ладья за ладью.
-    expect(staticExchange('3rk3/8/3p4/8/8/8/3R4/3RK3 w - - 0 1', 'd2', 'd6')).toBe(1);
+    expect(exchange('3rk3/8/3p4/8/8/8/3R4/3RK3 w - - 0 1')).toBe(1);
   });
 
   const evalAfter = (pvSan: string[]): EngineLine => ({

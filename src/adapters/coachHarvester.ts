@@ -42,7 +42,8 @@ export interface CoachImage {
   url: string;
 }
 
-const IMAGE = /\.(?:png|webp|jpe?g|svg)(?:[?#]|$)/i;
+/** Форматы, которые умеет сохранять toDataUrl. */
+const IMAGE = /\.(?:png|webp|jpe?g)(?:[?#]|$)/i;
 const NAME = /^[A-Z][a-z]{1,14}$/;
 const MAX_BYTES = 1_500_000;
 
@@ -66,7 +67,7 @@ export function coachesFromDom(doc: Document): CoachImage[] {
   for (const image of doc.querySelectorAll<HTMLImageElement>('[class*="coach" i] img, img[class*="coach" i]')) {
     const holder = image.closest('button, label, li, [role="option"], [class*="item" i]');
     const name = cleanName(image.alt) ?? cleanName(holder?.textContent);
-    if (name && isChessComImage(image.src)) found.push({ name, url: image.src });
+    if (name && IMAGE.test(image.src) && isChessComImage(image.src)) found.push({ name, url: image.src });
   }
   return found;
 }
@@ -90,7 +91,7 @@ async function coachesFromNetwork(): Promise<CoachImage[]> {
   const urls = performance
     .getEntriesByType('resource')
     .map((entry) => entry.name)
-    .filter((url) => /coach/i.test(url) && !IMAGE.test(url) && !/\.(?:js|css|woff2?|mp3|json\.map)(?:[?#]|$)/i.test(url))
+    .filter((url) => /coach/i.test(url) && !IMAGE.test(url) && !/\.(?:svg|js|css|woff2?|mp3|json\.map)(?:[?#]|$)/i.test(url))
     .filter((url) => url.startsWith(location.origin) && !seenResources.has(url))
     .slice(0, 3);
   const lists = await Promise.all(

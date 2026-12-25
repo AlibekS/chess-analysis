@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import { evalText } from '../core/evalText';
 import { formatLine } from '../core/explainerRu';
-import { analyzePosition, POSITION_DEPTH, type PositionAnalysis } from '../core/positionAnalysis';
+import { MaiaEngine } from '../core/maiaWorker';
+import { POSITION_DEPTH, predictPosition, searchPosition } from '../core/positionAnalysis';
+import type { EngineLine, HumanPrediction } from '../core/types';
 import { BoardView } from './BoardView';
 import { formatPercent } from './ProMetricsCard';
 
@@ -12,24 +14,41 @@ export function PositionView({ fen }: { fen: string }) {
   const turn = fen.split(' ')[1] as 'w' | 'b';
   const [side, setSide] = useState(turn);
   const [elo, setElo] = useState(1400);
-  const [result, setResult] = useState<PositionAnalysis>({ lines: [], human: null });
+  const [lines, setLines] = useState<EngineLine[]>([]);
+  const [human, setHuman] = useState<HumanPrediction[] | null>(null);
+  const [humanError, setHumanError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [active, setActive] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
-    setResult({ lines: [], human: null });
-    setError(null);
-    setActive(0);
-    analyzePosition(fen, elo, controller.signal, (change) => {
-      if (!controller.signal.aborted) setResult((current) => ({ ...current, ...change }));
-    }).catch((reason: Error) => {
-      if (!controller.signal.aborted) setError(reason.message);
-    });
+    const { signal } = controller;
+    searchPosition(fen, signal).then(
+      (found) => !signal.aborted && setLines(found),
+      (reason: Error) => !signal.aborted && setError(reason.message),
+    );
+    return () => controller.abort();
+  }, [fen]);
+
+  // Модель загружается один раз и отвечает на любой рейтинг за доли секунды.
+  const maia = useRef<Promise<MaiaEngine> | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    maia.current = MaiaEngine.create(controller.signal);
+    maia.current.catch(() => undefined);
+    return () => controller.abort();
+  }, []);
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    maia.current!.then((engine) => predictPosition(engine, fen, elo, signal)).then(
+      (found) => !signal.aborted && setHuman(found),
+      (reason: Error) => !signal.aborted && setHumanError(reason.message),
+    );
     return () => controller.abort();
   }, [fen, elo]);
 
-  const line = result.lines[active];
+  const line = lines[active];
   const uci = line?.pvUci[0];
   return (
     <div class="review">
@@ -43,7 +62,7 @@ export function PositionView({ fen }: { fen: string }) {
             }),
           }}
           side={side}
-          evaluation={result.lines[0] ? { line: result.lines[0], mover: turn } : null}
+          evaluation={lines[0] ? { line: lines[0], mover: turn } : null}
         />
         <button type="button" class="button flip" onClick={() => setSide(side === 'w' ? 'b' : 'w')}>
           Перевернуть доску
@@ -56,11 +75,11 @@ export function PositionView({ fen }: { fen: string }) {
             <p class="message-error" role="alert">
               {error}
             </p>
-          ) : result.lines.length === 0 ? (
+          ) : lines.length === 0 ? (
             <p class="muted">Stockfish 19 считает на глубину {POSITION_DEPTH}. Это может занять до полуминуты.</p>
           ) : (
             <ol class="engine-lines">
-              {result.lines.map((item, i) => (
+              {lines.map((item, i) => (
                 <li key={item.multipv}>
                   <button type="button" aria-pressed={i === active} onClick={() => setActive(i)}>
                     <b>{evalText(item, turn)}</b>
@@ -83,16 +102,16 @@ export function PositionView({ fen }: { fen: string }) {
               ))}
             </select>
           </label>
-          {result.human ? (
+          {human ? (
             <ul class="bars">
-              {result.human.slice(0, 5).map((move) => (
+              {human.slice(0, 5).map((move) => (
                 <li key={move.uci}>
                   <span class="san">{move.san}</span>
                   <span class="bar">
                     <span
                       style={{
                         width: `${move.probability * 100}%`,
-                        background: move.uci === result.lines[0]?.pvUci[0] ? '#81b64c' : '#c9a24b',
+                        background: move.uci === lines[0]?.pvUci[0] ? '#81b64c' : '#c9a24b',
                       }}
                     />
                   </span>
@@ -101,7 +120,7 @@ export function PositionView({ fen }: { fen: string }) {
               ))}
             </ul>
           ) : (
-            <p class="muted">Прогноз Maia появится здесь.</p>
+            <p class="muted">{humanError ? `Прогноз недоступен: ${humanError}` : 'Прогноз Maia появится здесь.'}</p>
           )}
         </section>
       </div>

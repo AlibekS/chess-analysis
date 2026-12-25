@@ -122,7 +122,9 @@ export function lineGap({ winBefore, winSecond }: Pick<MoveFacts, 'winBefore' | 
 
 function isTrilliant(f: MoveFacts): boolean {
   if (f.humanProbability === null) return false;
+  // Большой разрыв с первой линией и малая потеря совместимы только из-за шума двух оценок.
   return (
+    f.isEngineBest &&
     f.deltaW <= 2 &&
     lineGap(f) >= 12 &&
     f.winBefore >= 15 &&
@@ -133,8 +135,11 @@ function isTrilliant(f: MoveFacts): boolean {
 
 function isBrilliant(f: MoveFacts): boolean {
   if (f.winSecond === null) return false;
-  if (f.isSacrifice && f.deltaW <= 3 && f.winAfter >= 45) return true;
+  // В уже выигранной позиции жертва блестящая, только если это сильнейший ход, а не лишняя отдача.
+  const isNeeded = f.winBefore <= 88 || f.isEngineBest;
+  if (f.isSacrifice && isNeeded && f.deltaW <= 3 && f.winAfter >= 45) return true;
   return (
+    f.isEngineBest &&
     f.humanProbability !== null &&
     f.deltaW <= 2 &&
     lineGap(f) >= 8 &&

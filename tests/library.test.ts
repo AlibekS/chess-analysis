@@ -144,7 +144,7 @@ describe('общая коллекция Chess.com и сайта', () => {
     vi.stubGlobal('GM_setValue', (key: string, value: unknown) => store.set(key, value));
     await saveReview(review(), 'w');
     const [first] = store.get('collection') as Find[];
-    store.set('collection', [{ ...first!, id: 'с сайта', savedAt: 9 }]);
+    store.set('collection', [{ ...first!, id: 'другая:1', gameId: 'другая', savedAt: 9 }]);
     await syncSharedFinds();
     expect(await getFinds()).toHaveLength(3);
     expect(store.get('collection')).toHaveLength(3);
