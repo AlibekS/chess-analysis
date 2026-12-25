@@ -1,0 +1,31 @@
+{
+  "name": "chess-pro-coach",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Личный Pro-анализатор шахматных партий: Stockfish 19, Maia и тренер Дэвид на русском",
+  "type": "module",
+  "scripts": {
+    "dev": "vite --mode pages",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "build:eco": "node scripts/build-eco.mjs",
+    "build:userscript": "tsc --noEmit && vite build",
+    "build:pages": "tsc --noEmit && vite build --mode pages",
+    "preview:pages": "vite preview --mode pages"
+  },
+  "dependencies": {
+    "chess.js": "^1.4.0",
+    "idb": "^8.0.4",
+    "onnxruntime-web": "^1.31.1",
+    "preact": "^11.3.0"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "fake-indexeddb": "^6.2.9",
+    "happy-dom": "^21.0.4",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6",
+    "vite-plugin-monkey": "^8.1.1",
+    "vitest": "^5.1.2"
+  }
+}
