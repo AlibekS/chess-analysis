@@ -46,6 +46,12 @@ export default defineConfig(({ mode }) => ({
                 'raw.githubusercontent.com',
                 'cdn.jsdelivr.net',
                 'explorer.lichess.org',
+                // Портреты тренеров
+                'chesscomfiles.com',
+                // ИИ по личному ключу (необязательно)
+                'api.anthropic.com',
+                'generativelanguage.googleapis.com',
+                'localhost',
                 'api.chess.com',
                 'lichess.org',
               ],

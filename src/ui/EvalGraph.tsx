@@ -1,7 +1,8 @@
 import { useState } from 'preact/hooks';
 import type { AnalyzedMove, EngineMoveAnalysis } from '../core/types';
 import { BADGES } from './badges';
-import { formatEval, moveNumber } from './format';
+import { evalText } from '../core/evalText';
+import { moveNumber } from './format';
 
 const WIDTH = 396;
 const HEIGHT = 92;
@@ -77,7 +78,7 @@ export function EvalGraph({ moves, selectedPly, onSelect }: EvalGraphProps) {
               : { left: `${(hovered! / moves.length) * 100}%` }
           }
         >
-          <b>{formatEval(active.evalAfter, active.color)}</b> {moveNumber(active)}
+          <b>{evalText(active.evalAfter, active.color)}</b> {moveNumber(active)}
           {active.playedSan}, {BADGES[active.badge].labelRu.toLowerCase()}
         </div>
       )}

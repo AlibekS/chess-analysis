@@ -1,40 +1,37 @@
-import davidPortrait from '../../assets/coaches/david.png?inline';
-import type { EngineMoveAnalysis } from '../core/types';
+import type { AnalyzedMove, CoachProfile } from '../core/types';
+import { evalText } from '../core/evalText';
 import { BadgeIcon } from './badges';
-import { describeMove, formatClock, formatEval, moveNumber } from './format';
-
-export { davidPortrait };
+import { formatClock, moveNumber } from './format';
 
 interface CoachCardProps {
-  move: EngineMoveAnalysis | null;
+  coach: CoachProfile;
+  move: AnalyzedMove | null;
   clockSec: number | null;
-  /** Реплика, когда ход не выбран. */
-  message: string;
+  /** Реплика тренера. */
+  text: string;
 }
 
-export function CoachCard({ move, clockSec, message }: CoachCardProps) {
+export function CoachCard({ coach, move, clockSec, text }: CoachCardProps) {
   return (
-    <section aria-label="Тренер Дэвид">
-      <div class="coach">
-        <img src={davidPortrait} alt="Тренер Дэвид" />
-        <div class="bubble" aria-live="polite">
-          {move ? (
-            <>
-              <div class="bubble-head">
-                <BadgeIcon badge={move.badge} />
-                <span>
-                  {moveNumber(move)}
-                  {move.playedSan}
-                </span>
-                <span class="eval">{formatEval(move.evalAfter, move.color)}</span>
-              </div>
-              <p>{describeMove(move)}</p>
-              {clockSec !== null && <p>Осталось на часах: {formatClock(clockSec)}</p>}
-            </>
-          ) : (
-            <p>{message}</p>
-          )}
-        </div>
+    <section class="coach" aria-label={`Тренер ${coach.nameRu}`}>
+      <img src={coach.avatarDataUrl} alt={`Тренер ${coach.nameRu}`} />
+      <div class="bubble" aria-live="polite">
+        {move && (
+          <div class="bubble-head">
+            <BadgeIcon badge={move.badge} />
+            <span>
+              {moveNumber(move)}
+              {move.playedSan}
+            </span>
+            {clockSec !== null && (
+              <span class="clock" title="Осталось на часах">
+                {formatClock(clockSec)}
+              </span>
+            )}
+            <span class="eval">{evalText(move.evalAfter, move.color)}</span>
+          </div>
+        )}
+        <p>{text}</p>
       </div>
     </section>
   );

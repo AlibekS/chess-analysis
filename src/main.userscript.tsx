@@ -1,8 +1,11 @@
 import { render } from 'preact';
 import { captureGame, mountLauncher, showPlyOnBoard } from './adapters/chesscomDom';
+import { harvestCoaches } from './adapters/coachHarvester';
 import { parsePage } from './adapters/chesscomPage';
 import { getVerdict, pollFairPlay, releaseActiveMark } from './adapters/fairPlayGuard';
 import { AnalysisSession } from './core/session';
+import { getCoaches, type StoredCoach } from './core/storage';
+import { BoardLayer } from './ui/BoardLayer';
 import { LauncherButton, ShadowPanel } from './ui/ShadowPanel';
 import styles from './ui/styles.css?inline';
 
@@ -27,6 +30,20 @@ const launcher = createShadowHost();
 const panel = createShadowHost();
 panel.host.id = 'chess-pro-coach-panel';
 
+const layerHost = createShadowHost();
+layerHost.host.id = 'chess-pro-coach-board';
+const boardLayer = new BoardLayer(layerHost.host, layerHost.root);
+
+/** Портреты ищем реже: разметка с тренерами появляется только в их меню. */
+const HARVEST_EVERY = 4;
+let harvested: StoredCoach[] = [];
+let tick = 0;
+
+async function loadCoaches(): Promise<void> {
+  harvested = await getCoaches().catch(() => []);
+  if (isOpen) renderPanel();
+}
+
 let isOpen = false;
 let verdict = getVerdict();
 let pageKey = '';
@@ -49,6 +66,8 @@ function renderPanel(): void {
           // Вставленной вручную партии на доске страницы нет.
           if (game.source !== 'pgn' && getVerdict().allowed) showPlyOnBoard(ply, game.moves.length);
         }}
+        harvested={harvested}
+        onScene={(scene) => boardLayer.show(getVerdict().allowed ? scene : null)}
         onClose={close}
       />
     ) : null,
@@ -71,7 +90,11 @@ function close(): void {
 
 function update(): void {
   verdict = pollFairPlay();
-  if (!verdict.allowed && session.running) session.stop(verdict.messageRu);
+  if (!verdict.allowed) {
+    session.stop(verdict.messageRu);
+    // Подсказки на доске во время партии недопустимы так же, как и сам анализ.
+    boardLayer.show(null);
+  }
 
   const key = currentPageKey();
   if (key !== pageKey) {
@@ -79,7 +102,12 @@ function update(): void {
     session.reset();
   }
   mountLauncher(launcher.host, verdict.allowed && !isOpen);
+  tick += 1;
+  if (tick % HARVEST_EVERY === 0) {
+    void harvestCoaches().then((changed) => (changed ? loadCoaches() : undefined));
+  }
   if (isOpen) {
+    boardLayer.refresh();
     if (!panel.host.isConnected) document.body.append(panel.host);
     renderPanel();
   }
@@ -87,6 +115,7 @@ function update(): void {
 
 render(<LauncherButton onOpen={open} />, launcher.root);
 update();
+void loadCoaches();
 // Движок сам прерывает расчёт при начале партии: панель должна показать это без ожидания таймера.
 session.subscribe(() => {
   if (session.state.status === 'stopped') update();

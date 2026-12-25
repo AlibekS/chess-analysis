@@ -117,7 +117,7 @@ export function captureGame(): GameRecord | null {
 export function showPlyOnBoard(ply: number, totalPlies: number): boolean {
   for (const list of document.querySelectorAll(SELECTORS.moveList)) {
     const nodes = list.querySelectorAll(SELECTORS.moveNode);
-    if (nodes.length !== totalPlies) continue;
+    if (nodes.length !== totalPlies || ply < 1) continue;
     const node = nodes[ply - 1]!;
     const target = node.querySelector(SELECTORS.moveText) ?? node;
     const init = { bubbles: true, cancelable: true, composed: true, button: 0 };

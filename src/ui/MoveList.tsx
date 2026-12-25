@@ -1,7 +1,7 @@
 import { useEffect, useRef } from 'preact/hooks';
 import type { EngineMoveAnalysis, GameMove } from '../core/types';
 import { BadgeIcon } from './badges';
-import { formatEval } from './format';
+import { evalText } from '../core/evalText';
 
 interface MoveListProps {
   moves: GameMove[];
@@ -38,7 +38,7 @@ export function MoveList({ moves, analysis, selectedPly, onSelect }: MoveListPro
           >
             {result && <BadgeIcon badge={result.badge} />}
             <span>{move.san}</span>
-            {result && <span class="score">{formatEval(result.evalAfter, move.color)}</span>}
+            {result && <span class="score">{evalText(result.evalAfter, move.color)}</span>}
           </button>
         );
         const number = (

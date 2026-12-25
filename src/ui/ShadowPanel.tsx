@@ -1,23 +1,61 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { Verdict } from '../adapters/fairPlayGuard';
 import { gameFromPgn } from '../core/game';
 import { PROFILES } from '../core/gameAnalyzer';
+import { askCoach, isLlmReady, NO_LLM } from '../core/byokLlm';
+import { coachList, loadChoice, saveChoice } from '../core/coaches';
+import { compareWithBest, explainMove, formatLine } from '../core/explainerRu';
 import { readSetting, writeSetting } from '../core/gm';
 import type { AnalysisSession, SessionState } from '../core/session';
-import type { DepthProfile, GameRecord } from '../core/types';
-import { CoachCard, davidPortrait } from './CoachCard';
+import { isSpeechSupported, speak, stopSpeaking } from '../core/speech';
+import type { StoredCoach } from '../core/storage';
+import type { AnalyzedMove, DepthProfile, GameRecord } from '../core/types';
+import { Chess } from 'chess.js';
+import type { BoardScene } from './BoardLayer';
+import { CoachCard } from './CoachCard';
+import { CoachMenu } from './CoachMenu';
 import { playerElo } from '../core/proAnalyzer';
 import { EvalGraph } from './EvalGraph';
+import { ExplainCard } from './ExplainCard';
 import { MoveControls } from './MoveControls';
 import { MoveList } from './MoveList';
 import { ProMetricsCard } from './ProMetricsCard';
-import { Settings } from './Settings';
+import { Settings, type UserKeys } from './Settings';
 import { Summary } from './Summary';
+
+const VARIATION_PLIES = 6;
+const VARIATION_STEP_MS = 1_100;
+
+/** Позиции главной линии: до хода, затем после каждого полухода. */
+function variationFens(move: AnalyzedMove): string[] {
+  const chess = new Chess(move.fenBefore);
+  const fens = [chess.fen()];
+  for (const san of move.linesBefore[0]!.pvSan.slice(0, VARIATION_PLIES)) {
+    chess.move(san);
+    fens.push(chess.fen());
+  }
+  return fens;
+}
+
+const positionKey = (fen: string) => fen.split(' ').slice(0, 4).join(' ');
+
+function isRepetition(game: GameRecord, ply: number): boolean {
+  const key = positionKey(game.moves[ply - 1]!.fenAfter);
+  const fens = [game.initialFen, ...game.moves.slice(0, ply).map((move) => move.fenAfter)];
+  return fens.filter((fen) => positionKey(fen) === key).length >= 3;
+}
+
+function loadKeys(): UserKeys {
+  return {
+    lichessToken: readSetting('lichessToken', ''),
+    llm: { ...NO_LLM, ...readSetting<Partial<UserKeys['llm']>>('llm', {}) },
+  };
+}
 
 export function LauncherButton({ onOpen }: { onOpen: () => void }) {
   return (
     <button type="button" class="launcher" onClick={onOpen}>
-      <img src={davidPortrait} alt="" />
+      <img src={coachList([], 'friendly')[0]!.avatarDataUrl} alt="" />
       Pro-разбор (Дэвид)
     </button>
   );
@@ -90,18 +128,37 @@ export interface ShadowPanelProps {
   session: AnalysisSession;
   verdict: Verdict;
   capture: () => GameRecord | null;
-  /** Показать ход на доске страницы. */
+  /** Портреты, собранные на Chess.com. */
+  harvested: StoredCoach[];
+  /** Перевести доску страницы на ход партии (0: начальная позиция). */
   onShowPly: (game: GameRecord, ply: number) => void;
+  /** Нарисовать пометки или вариант поверх доски. */
+  onScene: (scene: BoardScene | null) => void;
   onClose: () => void;
 }
 
-export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: ShadowPanelProps) {
+export function ShadowPanel({
+  session,
+  verdict,
+  capture,
+  harvested,
+  onShowPly,
+  onScene,
+  onClose,
+}: ShadowPanelProps) {
   const [state, setState] = useState(session.state);
   const [profile, setProfile] = useState<DepthProfile>(() => {
     const saved = readSetting<string>('depthProfile', 'standard');
     return saved in PROFILES ? (saved as DepthProfile) : 'standard';
   });
-  const [lichessToken, setLichessToken] = useState(() => readSetting('lichessToken', ''));
+  const [keys, setKeys] = useState(loadKeys);
+  const [choice, setChoice] = useState(loadChoice);
+  const [isMenuOpen, setMenuOpen] = useState(false);
+  const [voice, setVoice] = useState(() => isSpeechSupported() && readSetting<boolean>('voice', false));
+  const [isExplaining, setExplaining] = useState(false);
+  /** Режим «Лучший ход»: сколько полуходов варианта сыграно; null, если показана партия. */
+  const [variationStep, setVariationStep] = useState<number | null>(null);
+  const [isVariationPlaying, setVariationPlaying] = useState(false);
   const [selectedPly, setSelectedPly] = useState<number | null>(null);
   const [manual, setManual] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
@@ -113,7 +170,7 @@ export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: S
     setSelectedPly(null);
     setManual(false);
     setCaptureError(null);
-    void session.start(game, { profile, lichessToken });
+    void session.start(game, { profile, lichessToken: keys.lichessToken });
   };
 
   const analysePage = () => {
@@ -146,9 +203,104 @@ export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: S
   const previousKey = keyPlies.findLast((ply) => ply < (selectedPly ?? 0));
   const nextKey = keyPlies.find((ply) => ply > (selectedPly ?? 0));
 
+  const coaches = coachList(harvested, choice.tone);
+  const coach = coaches.find((item) => item.id === choice.id) ?? coaches[0]!;
+  const elo = game ? playerElo(game, selected?.color ?? 'w') : 0;
+
+  const explanation = useMemo(
+    () =>
+      game && selected
+        ? explainMove({
+            move: selected,
+            previous: state.moves[index - 1] ?? null,
+            openingRu: state.opening?.nameRu ?? null,
+            tone: choice.tone,
+            elo,
+            isRepetition: isRepetition(game, selected.ply),
+          })
+        : null,
+    [game, selected, choice.tone],
+  );
+  const variation = useMemo(() => (selected ? variationFens(selected) : []), [selected]);
+  const lastStep = variation.length - 1;
+
+  const closeVariation = () => {
+    setVariationStep(null);
+    setVariationPlaying(false);
+  };
+  const toggleBest = () => {
+    if (!selected) return;
+    if (variationStep === null) setVariationStep(0);
+    else closeVariation();
+  };
+
+  // Другой ход: вариант прошлого хода больше не нужен.
+  useEffect(closeVariation, [selectedPly, game]);
+
   useEffect(() => {
-    if (game && selectedPly !== null) onShowPly(game, selectedPly);
-  }, [game, selectedPly]);
+    if (!isVariationPlaying || variationStep === null) return undefined;
+    if (variationStep >= lastStep) {
+      setVariationPlaying(false);
+      return undefined;
+    }
+    const timer = setTimeout(() => setVariationStep(variationStep + 1), VARIATION_STEP_MS);
+    return () => clearTimeout(timer);
+  }, [isVariationPlaying, variationStep, lastStep]);
+
+  // Доска: партия, лучший ход со стрелкой или шаг варианта.
+  useEffect(() => {
+    if (!game || selectedPly === null) {
+      onScene(null);
+    } else if (variationStep === null || !selected) {
+      onShowPly(game, selectedPly);
+      const played = game.moves[selectedPly - 1]!;
+      onScene({
+        fen: played.fenAfter,
+        ...(selected && { badge: { square: played.uci.slice(2, 4), badge: selected.badge } }),
+      });
+    } else if (variationStep === 0) {
+      const squares = { from: selected.bestUci.slice(0, 2), to: selected.bestUci.slice(2, 4) };
+      onShowPly(game, selectedPly - 1);
+      onScene({
+        fen: selected.fenBefore,
+        arrow: squares,
+        highlights: [squares.from, squares.to],
+        // К начальной позиции доску страницы не перевести: показываем свою без ожидания.
+        isVariation: selectedPly === 1,
+      });
+    } else {
+      const uci = selected.linesBefore[0]!.pvUci[variationStep - 1]!;
+      onScene({
+        fen: variation[variationStep]!,
+        highlights: [uci.slice(0, 2), uci.slice(2, 4)],
+        isVariation: true,
+      });
+    }
+  }, [game, selectedPly, selected, variationStep]);
+  useEffect(
+    () => () => {
+      onScene(null);
+      stopSpeaking();
+    },
+    [],
+  );
+
+  const coachText =
+    variationStep !== null && selected
+      ? variationStep === 0
+        ? compareWithBest(selected, state.moves[index - 1] ?? null, choice.tone)
+        : `Вариант: ${formatLine(selected.fenBefore, selected.linesBefore[0]!.pvSan, variationStep)}`
+      : (explanation?.short ?? coachMessage(state, verdict));
+
+  useEffect(() => {
+    if (!voice) return;
+    // Ходы варианта мелькают слишком быстро для голоса.
+    if (variationStep) return;
+    if (isExplaining && explanation && variationStep === null) {
+      speak(explanation.sections.map(({ text }) => text).join(' '));
+    } else if (explanation) speak(coachText);
+    else stopSpeaking();
+  }, [voice, explanation, isExplaining, variationStep === 0]);
 
   // Стрелки работают на всей странице, пока открыт разбор: щёлкать по панели не нужно.
   // Перехват на фазе погружения не даёт Chess.com сделать по тому же нажатию второй шаг.
@@ -159,6 +311,21 @@ export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: S
         target instanceof HTMLElement &&
         (target.isContentEditable || target.matches('textarea, select, input'));
       if (!game || typing || event.ctrlKey || event.altKey || event.metaKey) return;
+      const action = {
+        // На кнопках меню и настроек пробел нажимает кнопку, на ходах и листании показывает лучший ход.
+        Space:
+          target instanceof HTMLButtonElement && !target.closest('.moves, .controls') ? undefined : toggleBest,
+        KeyE: () => setExplaining(!isExplaining),
+        Escape: variationStep === null ? undefined : closeVariation,
+      }[event.code];
+      if (action && selected) {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        // Иначе Firefox при отпускании пробела ещё и нажмёт кнопку в фокусе.
+        panel.current?.focus();
+        action();
+        return;
+      }
       const last = game.moves.length;
       const current = selectedPly ?? 0;
       const next = {
@@ -176,7 +343,7 @@ export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: S
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [game, selectedPly, nextKey]);
+  }, [game, selectedPly, selected, nextKey, variationStep, isExplaining]);
 
   return (
     <div
@@ -187,7 +354,16 @@ export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: S
       ref={panel}
     >
       <header class="header">
-        <h2>Pro-разбор</h2>
+        <button
+          type="button"
+          class="coach-button"
+          aria-expanded={isMenuOpen}
+          title="Тренер и стиль речи"
+          onClick={() => setMenuOpen(!isMenuOpen)}
+        >
+          <img src={coach.avatarDataUrl} alt="" />
+          {coach.nameRu} <span aria-hidden="true">▾</span>
+        </button>
         <select
           aria-label="Глубина анализа"
           value={profile}
@@ -203,24 +379,107 @@ export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: S
             </option>
           ))}
         </select>
+        {isSpeechSupported() && (
+          <button
+            type="button"
+            class="icon-button"
+            aria-label="Озвучка"
+            title="Озвучка комментариев"
+            aria-pressed={voice}
+            onClick={() => {
+              if (voice) stopSpeaking();
+              setVoice(!voice);
+              writeSetting('voice', !voice);
+            }}
+          >
+            {voice ? '🔊' : '🔇'}
+          </button>
+        )}
         <button type="button" class="icon-button" aria-label="Закрыть" onClick={onClose}>
           ×
         </button>
       </header>
 
+      {isMenuOpen && (
+        <CoachMenu
+          coaches={coaches}
+          choice={{ ...choice, id: coach.id }}
+          onChange={(next) => {
+            setChoice(next);
+            saveChoice(next);
+          }}
+        />
+      )}
+
       <CoachCard
+        coach={coach}
         move={selected}
         clockSec={game?.moves[index]?.clockSec ?? null}
-        message={coachMessage(state, verdict)}
+        text={coachText}
       />
       <div class="row">
-        <button type="button" class="button" disabled title="Появится на этапе 3">
+        <button
+          type="button"
+          class="button"
+          aria-pressed={variationStep !== null}
+          disabled={!selected}
+          title="Пробел"
+          onClick={toggleBest}
+        >
           ⭐ Лучший ход
         </button>
-        <button type="button" class="button" disabled title="Появится на этапе 3">
+        <button
+          type="button"
+          class="button"
+          aria-pressed={isExplaining}
+          disabled={!selected}
+          title="Клавиша E"
+          onClick={() => setExplaining(!isExplaining)}
+        >
           💡 Пояснить ход
         </button>
       </div>
+      {variationStep !== null && (
+        <div class="row variation">
+          <button
+            type="button"
+            class="icon-button"
+            aria-label="Шаг варианта назад"
+            disabled={variationStep === 0}
+            onClick={() => {
+              setVariationPlaying(false);
+              setVariationStep(variationStep - 1);
+            }}
+          >
+            ‹
+          </button>
+          <button
+            type="button"
+            class="button"
+            onClick={() => {
+              if (variationStep >= lastStep) setVariationStep(0);
+              setVariationPlaying(!isVariationPlaying);
+            }}
+          >
+            {isVariationPlaying ? '❚❚ Пауза' : '▶ Показать вариант'}
+          </button>
+          <button
+            type="button"
+            class="icon-button"
+            aria-label="Шаг варианта вперёд"
+            disabled={variationStep >= lastStep}
+            onClick={() => {
+              setVariationPlaying(false);
+              setVariationStep(variationStep + 1);
+            }}
+          >
+            ›
+          </button>
+          <button type="button" class="button" title="Escape" onClick={closeVariation}>
+            ↩ В партию
+          </button>
+        </div>
+      )}
 
       <div class="scroll">
         {busy && (
@@ -249,39 +508,19 @@ export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: S
           </section>
         )}
 
-        {verdict.allowed && !busy && (
-          <div class="row">
-            {game && (
-              <button type="button" class="button" onClick={() => analyse(game)}>
-                Пересчитать
-              </button>
-            )}
-            <button type="button" class="button" onClick={analysePage}>
-              Партия со страницы
-            </button>
-            {!manual && (
-              <button type="button" class="button" onClick={() => setManual(true)}>
-                Вставить PGN
-              </button>
-            )}
-          </div>
-        )}
-        {verdict.allowed && !busy && manual && (
-          <ManualPgn
-            onSubmit={(pgn) => {
-              try {
-                analyse(gameFromPgn(pgn));
-                return null;
-              } catch (error) {
-                return (error as Error).message;
-              }
-            }}
+        {isExplaining && explanation && selected && (
+          <ExplainCard
+            explanation={explanation}
+            askAi={
+              isLlmReady(keys.llm)
+                ? () => askCoach(keys.llm, selected, explanation, choice.tone, elo)
+                : null
+            }
           />
         )}
-
         <ProMetricsCard
           move={selected}
-          elo={game ? playerElo(game, selected?.color ?? 'w') : 0}
+          elo={elo}
           message={proMessage(state, selected !== null)}
         />
 
@@ -332,11 +571,42 @@ export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: S
             />
           </>
         )}
+        {verdict.allowed && !busy && (
+          <div class="row">
+            {game && (
+              <button type="button" class="button" onClick={() => analyse(game)}>
+                Пересчитать
+              </button>
+            )}
+            <button type="button" class="button" onClick={analysePage}>
+              Партия со страницы
+            </button>
+            {!manual && (
+              <button type="button" class="button" onClick={() => setManual(true)}>
+                Вставить PGN
+              </button>
+            )}
+          </div>
+        )}
+        {verdict.allowed && !busy && manual && (
+          <ManualPgn
+            onSubmit={(pgn) => {
+              try {
+                analyse(gameFromPgn(pgn));
+                return null;
+              } catch (error) {
+                return (error as Error).message;
+              }
+            }}
+          />
+        )}
+
         <Settings
-          token={lichessToken}
-          onSave={(token) => {
-            setLichessToken(token);
-            writeSetting('lichessToken', token);
+          keys={keys}
+          onSave={(next) => {
+            setKeys(next);
+            writeSetting('lichessToken', next.lichessToken);
+            writeSetting('llm', next.llm);
           }}
         />
       </div>

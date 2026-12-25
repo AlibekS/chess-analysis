@@ -81,7 +81,7 @@ export class LichessExplorer {
     });
     try {
       const { status, data } = await requestJson(`${ENDPOINT}?${query}`, {
-        Authorization: `Bearer ${this.token}`,
+        headers: { Authorization: `Bearer ${this.token}` },
       });
       if (status === 401 || status === 403) {
         this.problem = 'Lichess не принял токен: проверьте его в настройках.';

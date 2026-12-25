@@ -6,7 +6,8 @@ import { gameFromPgn } from '../src/core/game';
 import { analyzeGame, type PositionEngine } from '../src/core/gameAnalyzer';
 import { engineCount } from '../src/core/session';
 import { LineCollector, parseInfoLine, type UciLine } from '../src/core/uci';
-import { describeMove, formatClock, formatEval } from '../src/ui/format';
+import { evalText } from '../src/core/evalText';
+import { formatClock } from '../src/ui/format';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -121,11 +122,9 @@ describe('анализ партии', () => {
     expect(moves[1]!.evalAfter.scoreCp).toBe(70);
   });
 
-  it('показывает оценку со стороны белых и называет сильнейший ход', async () => {
+  it('показывает оценку со стороны белых', async () => {
     const { moves } = await run([engine(script)]);
-    expect(moves.map((m) => formatEval(m.evalAfter, m.color))).toEqual(['−0,6', '−0,7', '−М1', '0-1']);
-    expect(describeMove(moves[0]!)).toBe('Неточность. Сильнее было e4 (+0,3).');
-    expect(describeMove(moves[3]!)).toBe('Мат! Партия завершена.');
+    expect(moves.map((m) => evalText(m.evalAfter, m.color))).toEqual(['−0,6', '−0,7', '−М1', '0-1']);
   });
 });
 

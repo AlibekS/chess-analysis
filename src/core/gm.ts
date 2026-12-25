@@ -6,9 +6,10 @@ interface GmResponse {
 }
 
 interface GmRequest {
-  method: 'GET';
+  method: 'GET' | 'POST';
   url: string;
   headers?: Record<string, string>;
+  data?: string;
   responseType: 'arraybuffer' | 'json';
   timeout: number;
   onload: (response: GmResponse) => void;
@@ -56,22 +57,38 @@ export interface JsonResponse {
   data: unknown;
 }
 
-/** GET с разбором JSON. Код ответа возвращается как есть; исключение только при сбое сети. */
-export async function requestJson(
-  url: string,
-  headers: Record<string, string>,
-  timeoutMs = 10_000,
-): Promise<JsonResponse> {
+export interface JsonRequest {
+  headers?: Record<string, string>;
+  /** Тело запроса; если задано, отправляется POST. */
+  body?: unknown;
+  timeoutMs?: number;
+}
+
+/** Запрос JSON. Код ответа возвращается как есть; исключение только при сбое сети. */
+export async function requestJson(url: string, options: JsonRequest = {}): Promise<JsonResponse> {
+  const { body, timeoutMs = 10_000 } = options;
+  const method = body === undefined ? 'GET' : 'POST';
+  const headers = {
+    ...options.headers,
+    ...(body !== undefined && { 'Content-Type': 'application/json' }),
+  };
+  const data = body === undefined ? undefined : JSON.stringify(body);
   if (typeof GM_xmlhttpRequest === 'undefined') {
-    const response = await fetch(url, { headers, signal: AbortSignal.timeout(timeoutMs) });
-    return { status: response.status, data: response.ok ? await response.json() : null };
+    const response = await fetch(url, {
+      method,
+      headers,
+      signal: AbortSignal.timeout(timeoutMs),
+      ...(data !== undefined && { body: data }),
+    });
+    return { status: response.status, data: await response.json().catch(() => null) };
   }
   const request = GM_xmlhttpRequest;
   return new Promise((resolve, reject) => {
     request({
-      method: 'GET',
+      method,
       url,
       headers,
+      ...(data !== undefined && { data }),
       responseType: 'json',
       timeout: timeoutMs,
       onload: ({ status, response }) => resolve({ status, data: response }),

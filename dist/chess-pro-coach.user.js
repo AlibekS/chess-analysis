@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Pro Coach (SF19 + Maia + David RU)
 // @namespace    https://github.com/AlibekS/chess-analysis
-// @version      0.2.1
+// @version      0.3.0
 // @description  Личный Pro-анализатор шахматных партий: Stockfish 19, Maia и тренер Дэвид на русском
 // @downloadURL  https://raw.githubusercontent.com/AlibekS/chess-analysis/main/dist/chess-pro-coach.user.js
 // @updateURL    https://raw.githubusercontent.com/AlibekS/chess-analysis/main/dist/chess-pro-coach.user.js
@@ -11,6 +11,10 @@
 // @connect      raw.githubusercontent.com
 // @connect      cdn.jsdelivr.net
 // @connect      explorer.lichess.org
+// @connect      chesscomfiles.com
+// @connect      api.anthropic.com
+// @connect      generativelanguage.googleapis.com
+// @connect      localhost
 // @connect      api.chess.com
 // @connect      lichess.org
 // @grant        GM_getValue
@@ -3428,23 +3432,33 @@
 			});
 		});
 	}
-	async function requestJson(url, headers, timeoutMs = 1e4) {
+	async function requestJson(url, options = {}) {
+		const { body, timeoutMs = 1e4 } = options;
+		const method = body === void 0 ? "GET" : "POST";
+		const headers = {
+			...options.headers,
+			...body !== void 0 && { "Content-Type": "application/json" }
+		};
+		const data = body === void 0 ? void 0 : JSON.stringify(body);
 		if (typeof GM_xmlhttpRequest === "undefined") {
 			const response = await fetch(url, {
+				method,
 				headers,
-				signal: AbortSignal.timeout(timeoutMs)
+				signal: AbortSignal.timeout(timeoutMs),
+				...data !== void 0 && { body: data }
 			});
 			return {
 				status: response.status,
-				data: response.ok ? await response.json() : null
+				data: await response.json().catch(() => null)
 			};
 		}
 		const request = GM_xmlhttpRequest;
 		return new Promise((resolve, reject) => {
 			request({
-				method: "GET",
+				method,
 				url,
 				headers,
+				...data !== void 0 && { data },
 				responseType: "json",
 				timeout: timeoutMs,
 				onload: ({ status, response }) => resolve({
@@ -3781,7 +3795,7 @@
 	function showPlyOnBoard(ply, totalPlies) {
 		for (const list of document.querySelectorAll(SELECTORS.moveList)) {
 			const nodes = list.querySelectorAll(SELECTORS.moveNode);
-			if (nodes.length !== totalPlies) continue;
+			if (nodes.length !== totalPlies || ply < 1) continue;
 			const node = nodes[ply - 1];
 			const target = node.querySelector(SELECTORS.moveText) ?? node;
 			const init = {
@@ -3817,6 +3831,430 @@
 		if (host.parentElement === parent) return;
 		host.style.cssText = sidebar ? "display:block;flex:none;" : "position:fixed;right:16px;bottom:16px;z-index:2147483000;";
 		parent.prepend(host);
+	}
+	var instanceOfAny = (object, constructors) => constructors.some((c) => object instanceof c);
+	var idbProxyableTypes;
+	var cursorAdvanceMethods;
+	function getIdbProxyableTypes() {
+		return idbProxyableTypes || (idbProxyableTypes = [
+			IDBIndex,
+			IDBObjectStore,
+			IDBCursor,
+			IDBDatabase,
+			IDBTransaction
+		]);
+	}
+	function getCursorAdvanceMethods() {
+		return cursorAdvanceMethods || (cursorAdvanceMethods = [
+			"advance",
+			"continue",
+			"continuePrimaryKey"
+		].map((method) => IDBCursor.prototype[method]));
+	}
+	var transactionDoneMap = new WeakMap();
+	var transformCache = new WeakMap();
+	var reverseTransformCache = new WeakMap();
+	function promisifyRequest(request) {
+		const promise = new Promise((resolve, reject) => {
+			const unlisten = () => {
+				request.removeEventListener("success", success);
+				request.removeEventListener("error", error);
+			};
+			const success = () => {
+				resolve(wrap(request.result));
+				unlisten();
+			};
+			const error = () => {
+				reject(request.error);
+				unlisten();
+			};
+			request.addEventListener("success", success);
+			request.addEventListener("error", error);
+		});
+		reverseTransformCache.set(promise, request);
+		return promise;
+	}
+	function cacheDonePromiseForTransaction(tx) {
+		if (transactionDoneMap.has(tx)) return;
+		const done = new Promise((resolve, reject) => {
+			const unlisten = () => {
+				tx.removeEventListener("complete", complete);
+				tx.removeEventListener("error", error);
+				tx.removeEventListener("abort", error);
+			};
+			const complete = () => {
+				resolve();
+				unlisten();
+			};
+			const error = () => {
+				reject(tx.error || new DOMException("AbortError", "AbortError"));
+				unlisten();
+			};
+			tx.addEventListener("complete", complete);
+			tx.addEventListener("error", error);
+			tx.addEventListener("abort", error);
+		});
+		transactionDoneMap.set(tx, done);
+	}
+	var idbProxyTraps = {
+		get(target, prop, receiver) {
+			if (target instanceof IDBTransaction) {
+				if (prop === "done") return transactionDoneMap.get(target);
+				if (prop === "store") return receiver.objectStoreNames[1] ? void 0 : receiver.objectStore(receiver.objectStoreNames[0]);
+			}
+			return wrap(target[prop]);
+		},
+		set(target, prop, value) {
+			target[prop] = value;
+			return true;
+		},
+		has(target, prop) {
+			if (target instanceof IDBTransaction && (prop === "done" || prop === "store")) return true;
+			return prop in target;
+		}
+	};
+	function replaceTraps(callback) {
+		idbProxyTraps = callback(idbProxyTraps);
+	}
+	function wrapFunction(func) {
+		if (getCursorAdvanceMethods().includes(func)) return function(...args) {
+			func.apply(unwrap(this), args);
+			return wrap(this.request);
+		};
+		return function(...args) {
+			return wrap(func.apply(unwrap(this), args));
+		};
+	}
+	function transformCachableValue(value) {
+		if (typeof value === "function") return wrapFunction(value);
+		if (value instanceof IDBTransaction) cacheDonePromiseForTransaction(value);
+		if (instanceOfAny(value, getIdbProxyableTypes())) return new Proxy(value, idbProxyTraps);
+		return value;
+	}
+	function wrap(value) {
+		if (value instanceof IDBRequest) return promisifyRequest(value);
+		if (transformCache.has(value)) return transformCache.get(value);
+		const newValue = transformCachableValue(value);
+		if (!Object.is(newValue, value)) {
+			transformCache.set(value, newValue);
+			reverseTransformCache.set(newValue, value);
+		}
+		return newValue;
+	}
+	var unwrap = (value) => reverseTransformCache.get(value);
+	function openDB(name, version, { blocked, upgrade, blocking, terminated } = {}) {
+		const request = indexedDB.open(name, version);
+		const openPromise = wrap(request);
+		if (upgrade) request.addEventListener("upgradeneeded", (event) => {
+			upgrade(wrap(request.result), event.oldVersion, event.newVersion, wrap(request.transaction), event);
+		});
+		if (blocked) request.addEventListener("blocked", (event) => blocked(event.oldVersion, event.newVersion, event));
+		openPromise.then((db) => {
+			if (terminated) db.addEventListener("close", () => terminated());
+			if (blocking) db.addEventListener("versionchange", (event) => blocking(event.oldVersion, event.newVersion, event));
+		}).catch(() => {});
+		return openPromise;
+	}
+	var readMethods = [
+		"get",
+		"getKey",
+		"getAll",
+		"getAllKeys",
+		"count"
+	];
+	var writeMethods = [
+		"put",
+		"add",
+		"delete",
+		"clear"
+	];
+	var cachedMethods = {};
+	function getMethod(target, prop) {
+		if (!(target instanceof IDBDatabase && !(prop in target) && typeof prop === "string")) return;
+		if (cachedMethods[prop]) return cachedMethods[prop];
+		const targetFuncName = prop.replace(/FromIndex$/, "");
+		const useIndex = prop !== targetFuncName;
+		const isWrite = writeMethods.includes(targetFuncName);
+		if (!(targetFuncName in (useIndex ? IDBIndex : IDBObjectStore).prototype) || !(isWrite || readMethods.includes(targetFuncName))) return;
+		const method = async function(storeName, ...args) {
+			const tx = this.transaction(storeName, isWrite ? "readwrite" : "readonly");
+			let target = tx.store;
+			if (useIndex) target = target.index(args.shift());
+			return (await Promise.all([target[targetFuncName](...args), isWrite && tx.done]))[0];
+		};
+		return cachedMethods[prop] = method;
+	}
+	replaceTraps((oldTraps) => ({
+		...oldTraps,
+		get: (target, prop, receiver) => getMethod(target, prop) || oldTraps.get(target, prop, receiver),
+		has: (target, prop) => !!getMethod(target, prop) || oldTraps.has(target, prop)
+	}));
+	var advanceMethodProps = [
+		"advance",
+		"continue",
+		"continuePrimaryKey"
+	];
+	var methodMap = {};
+	var advanceResults = new WeakMap();
+	var ittrProxiedCursorToOriginalProxy = new WeakMap();
+	var cursorIteratorTraps = { get(target, prop) {
+		if (!advanceMethodProps.includes(prop)) return target[prop];
+		let cachedFunc = methodMap[prop];
+		if (!cachedFunc) cachedFunc = methodMap[prop] = function(...args) {
+			advanceResults.set(this, ittrProxiedCursorToOriginalProxy.get(this)[prop](...args));
+		};
+		return cachedFunc;
+	} };
+	async function* iterate(...args) {
+		let cursor = this;
+		if (!(cursor instanceof IDBCursor)) cursor = await cursor.openCursor(...args);
+		if (!cursor) return;
+		cursor = cursor;
+		const proxiedCursor = new Proxy(cursor, cursorIteratorTraps);
+		ittrProxiedCursorToOriginalProxy.set(proxiedCursor, cursor);
+		reverseTransformCache.set(proxiedCursor, unwrap(cursor));
+		while (cursor) {
+			yield proxiedCursor;
+			cursor = await (advanceResults.get(proxiedCursor) || cursor.continue());
+			advanceResults.delete(proxiedCursor);
+		}
+	}
+	function isIteratorProp(target, prop) {
+		return prop === Symbol.asyncIterator && instanceOfAny(target, [
+			IDBIndex,
+			IDBObjectStore,
+			IDBCursor
+		]) || prop === "iterate" && instanceOfAny(target, [IDBIndex, IDBObjectStore]);
+	}
+	replaceTraps((oldTraps) => ({
+		...oldTraps,
+		get(target, prop, receiver) {
+			if (isIteratorProp(target, prop)) return iterate;
+			return oldTraps.get(target, prop, receiver);
+		},
+		has(target, prop) {
+			return isIteratorProp(target, prop) || oldTraps.has(target, prop);
+		}
+	}));
+	var dbPromise = null;
+	function db() {
+		dbPromise ??= openDB("chess-pro-coach", 3, {
+			upgrade(database, oldVersion) {
+				if (oldVersion < 1) database.createObjectStore("binaries");
+				if (oldVersion < 2) database.createObjectStore("explorer");
+				if (oldVersion < 3) database.createObjectStore("coaches", { keyPath: "id" });
+			},
+			blocking(_current, _blocked, event) {
+				event.target.close();
+				dbPromise = null;
+			},
+			terminated() {
+				dbPromise = null;
+			}
+		}).catch((error) => {
+			dbPromise = null;
+			throw error;
+		});
+		return dbPromise;
+	}
+	async function getBinary(sha256) {
+		return (await db()).get("binaries", sha256);
+	}
+	async function putBinary(sha256, data) {
+		await (await db()).put("binaries", data, sha256);
+	}
+	async function getExplorer(key) {
+		return (await db()).get("explorer", key);
+	}
+	async function putExplorer(key, value) {
+		await (await db()).put("explorer", value, key);
+	}
+	async function getCoaches() {
+		return (await db()).getAll("coaches");
+	}
+	async function putCoach(coach) {
+		await (await db()).put("coaches", coach);
+	}
+	var NAMES_RU = {
+		david: "Дэвид",
+		mae: "Мэй",
+		dante: "Данте",
+		nadia: "Надя",
+		danny: "Дэнни",
+		anna: "Анна",
+		levy: "Леви",
+		hikaru: "Хикару",
+		magnus: "Магнус",
+		vishy: "Виши",
+		ben: "Бен",
+		robert: "Роберт"
+	};
+	var LATIN = [
+		["shch", "щ"],
+		["sch", "ш"],
+		["sh", "ш"],
+		["ch", "ч"],
+		["zh", "ж"],
+		["kh", "х"],
+		["ph", "ф"],
+		["th", "т"],
+		["ck", "к"],
+		["ya", "я"],
+		["yu", "ю"],
+		["ee", "и"],
+		["oo", "у"],
+		["a", "а"],
+		["b", "б"],
+		["c", "к"],
+		["d", "д"],
+		["e", "е"],
+		["f", "ф"],
+		["g", "г"],
+		["h", "х"],
+		["i", "и"],
+		["j", "дж"],
+		["k", "к"],
+		["l", "л"],
+		["m", "м"],
+		["n", "н"],
+		["o", "о"],
+		["p", "п"],
+		["q", "к"],
+		["r", "р"],
+		["s", "с"],
+		["t", "т"],
+		["u", "у"],
+		["v", "в"],
+		["w", "в"],
+		["x", "кс"],
+		["y", "и"],
+		["z", "з"]
+	];
+	function coachNameRu(name) {
+		const lower = name.toLowerCase();
+		if (NAMES_RU[lower]) return NAMES_RU[lower];
+		let rest = lower;
+		let result = "";
+		while (rest) {
+			const pair = LATIN.find(([latin]) => rest.startsWith(latin));
+			result += pair ? pair[1] : rest[0];
+			rest = rest.slice(pair ? pair[0].length : 1);
+		}
+		return result.charAt(0).toUpperCase() + result.slice(1);
+	}
+	var IMAGE = /\.(?:png|webp|jpe?g|svg)(?:[?#]|$)/i;
+	var NAME = /^[A-Z][a-z]{1,14}$/;
+	var MAX_BYTES = 15e5;
+	var isChessComImage = (url) => {
+		try {
+			const { protocol, hostname } = new URL(url);
+			return protocol === "https:" && /(^|\.)(chess\.com|chesscomfiles\.com)$/.test(hostname);
+		} catch {
+			return false;
+		}
+	};
+	var cleanName = (text) => {
+		const name = (text ?? "").replace(/\bcoach\b/gi, "").trim();
+		return NAME.test(name) ? name : null;
+	};
+	function coachesFromDom(doc) {
+		const found = [];
+		for (const image of doc.querySelectorAll("[class*=\"coach\" i] img, img[class*=\"coach\" i]")) {
+			const holder = image.closest("button, label, li, [role=\"option\"], [class*=\"item\" i]");
+			const name = cleanName(image.alt) ?? cleanName(holder?.textContent);
+			if (name && isChessComImage(image.src)) found.push({
+				name,
+				url: image.src
+			});
+		}
+		return found;
+	}
+	function coachesFromJson(data, depth = 0) {
+		if (depth > 6 || data === null || typeof data !== "object") return [];
+		if (Array.isArray(data)) return data.flatMap((item) => coachesFromJson(item, depth + 1));
+		const record = data;
+		const strings = Object.entries(record).filter((entry) => typeof entry[1] === "string");
+		const name = cleanName(strings.find(([key]) => /^(name|displayName|firstName|title)$/.test(key))?.[1]);
+		const url = strings.find(([, value]) => IMAGE.test(value) && isChessComImage(value))?.[1];
+		return [...name && url ? [{
+			name,
+			url
+		}] : [], ...Object.values(record).flatMap((value) => coachesFromJson(value, depth + 1))];
+	}
+	var seenResources = new Set();
+	async function coachesFromNetwork() {
+		const urls = performance.getEntriesByType("resource").map((entry) => entry.name).filter((url) => /coach/i.test(url) && !IMAGE.test(url) && !/\.(?:js|css|woff2?|mp3|json\.map)(?:[?#]|$)/i.test(url)).filter((url) => url.startsWith(location.origin) && !seenResources.has(url)).slice(0, 3);
+		return (await Promise.all(urls.map(async (url) => {
+			seenResources.add(url);
+			try {
+				const response = await fetch(url, { credentials: "same-origin" });
+				return response.ok ? coachesFromJson(await response.json()) : [];
+			} catch {
+				return [];
+			}
+		}))).flat();
+	}
+	var SIGNATURES = [
+		["image/png", [
+			137,
+			80,
+			78,
+			71
+		]],
+		["image/jpeg", [
+			255,
+			216,
+			255
+		]],
+		["image/webp", [
+			82,
+			73,
+			70,
+			70
+		]]
+	];
+	function toDataUrl(data) {
+		const bytes = new Uint8Array(data);
+		const type = SIGNATURES.find(([, signature]) => signature.every((byte, i) => bytes[i] === byte))?.[0];
+		if (!type || bytes.length > MAX_BYTES) return null;
+		let binary = "";
+		for (let i = 0; i < bytes.length; i += 32768) binary += String.fromCharCode(...bytes.subarray(i, i + 32768));
+		return `data:${type};base64,${btoa(binary)}`;
+	}
+	var failed = new Set();
+	var running = false;
+	async function harvestCoaches() {
+		if (running) return false;
+		running = true;
+		try {
+			const images = [...coachesFromDom(document), ...await coachesFromNetwork()];
+			if (images.length === 0) return false;
+			const known = new Map((await getCoaches()).map((coach) => [coach.id, coach]));
+			let changed = false;
+			for (const { name, url } of images) {
+				const id = name.toLowerCase();
+				if (known.get(id)?.url === url || failed.has(url)) continue;
+				const avatarDataUrl = await downloadBinary(url).then(toDataUrl).catch(() => null);
+				if (!avatarDataUrl) {
+					failed.add(url);
+					continue;
+				}
+				const coach = {
+					id,
+					nameRu: coachNameRu(name),
+					avatarDataUrl,
+					url
+				};
+				await putCoach(coach);
+				known.set(id, coach);
+				changed = true;
+			}
+			return changed;
+		} catch {
+			return false;
+		} finally {
+			running = false;
+		}
 	}
 	var clamp = (min, max, value) => Math.min(max, Math.max(min, value));
 	function winPctFromCp(cp) {
@@ -4079,250 +4517,14 @@
 		return {
 			moves: result,
 			accuracy: gameAccuracy(positions.map((lines, i) => {
-				const color = i < game.moves.length ? game.moves[i].color : opposite(game.moves.at(-1).color);
+				const color = i < game.moves.length ? game.moves[i].color : opposite$1(game.moves.at(-1).color);
 				const win = winPctFromScore(lines[0]);
 				return color === "w" ? win : 100 - win;
 			}), result),
 			positions
 		};
 	}
-	var opposite = (color) => color === "w" ? "b" : "w";
-	var instanceOfAny = (object, constructors) => constructors.some((c) => object instanceof c);
-	var idbProxyableTypes;
-	var cursorAdvanceMethods;
-	function getIdbProxyableTypes() {
-		return idbProxyableTypes || (idbProxyableTypes = [
-			IDBIndex,
-			IDBObjectStore,
-			IDBCursor,
-			IDBDatabase,
-			IDBTransaction
-		]);
-	}
-	function getCursorAdvanceMethods() {
-		return cursorAdvanceMethods || (cursorAdvanceMethods = [
-			"advance",
-			"continue",
-			"continuePrimaryKey"
-		].map((method) => IDBCursor.prototype[method]));
-	}
-	var transactionDoneMap = new WeakMap();
-	var transformCache = new WeakMap();
-	var reverseTransformCache = new WeakMap();
-	function promisifyRequest(request) {
-		const promise = new Promise((resolve, reject) => {
-			const unlisten = () => {
-				request.removeEventListener("success", success);
-				request.removeEventListener("error", error);
-			};
-			const success = () => {
-				resolve(wrap(request.result));
-				unlisten();
-			};
-			const error = () => {
-				reject(request.error);
-				unlisten();
-			};
-			request.addEventListener("success", success);
-			request.addEventListener("error", error);
-		});
-		reverseTransformCache.set(promise, request);
-		return promise;
-	}
-	function cacheDonePromiseForTransaction(tx) {
-		if (transactionDoneMap.has(tx)) return;
-		const done = new Promise((resolve, reject) => {
-			const unlisten = () => {
-				tx.removeEventListener("complete", complete);
-				tx.removeEventListener("error", error);
-				tx.removeEventListener("abort", error);
-			};
-			const complete = () => {
-				resolve();
-				unlisten();
-			};
-			const error = () => {
-				reject(tx.error || new DOMException("AbortError", "AbortError"));
-				unlisten();
-			};
-			tx.addEventListener("complete", complete);
-			tx.addEventListener("error", error);
-			tx.addEventListener("abort", error);
-		});
-		transactionDoneMap.set(tx, done);
-	}
-	var idbProxyTraps = {
-		get(target, prop, receiver) {
-			if (target instanceof IDBTransaction) {
-				if (prop === "done") return transactionDoneMap.get(target);
-				if (prop === "store") return receiver.objectStoreNames[1] ? void 0 : receiver.objectStore(receiver.objectStoreNames[0]);
-			}
-			return wrap(target[prop]);
-		},
-		set(target, prop, value) {
-			target[prop] = value;
-			return true;
-		},
-		has(target, prop) {
-			if (target instanceof IDBTransaction && (prop === "done" || prop === "store")) return true;
-			return prop in target;
-		}
-	};
-	function replaceTraps(callback) {
-		idbProxyTraps = callback(idbProxyTraps);
-	}
-	function wrapFunction(func) {
-		if (getCursorAdvanceMethods().includes(func)) return function(...args) {
-			func.apply(unwrap(this), args);
-			return wrap(this.request);
-		};
-		return function(...args) {
-			return wrap(func.apply(unwrap(this), args));
-		};
-	}
-	function transformCachableValue(value) {
-		if (typeof value === "function") return wrapFunction(value);
-		if (value instanceof IDBTransaction) cacheDonePromiseForTransaction(value);
-		if (instanceOfAny(value, getIdbProxyableTypes())) return new Proxy(value, idbProxyTraps);
-		return value;
-	}
-	function wrap(value) {
-		if (value instanceof IDBRequest) return promisifyRequest(value);
-		if (transformCache.has(value)) return transformCache.get(value);
-		const newValue = transformCachableValue(value);
-		if (!Object.is(newValue, value)) {
-			transformCache.set(value, newValue);
-			reverseTransformCache.set(newValue, value);
-		}
-		return newValue;
-	}
-	var unwrap = (value) => reverseTransformCache.get(value);
-	function openDB(name, version, { blocked, upgrade, blocking, terminated } = {}) {
-		const request = indexedDB.open(name, version);
-		const openPromise = wrap(request);
-		if (upgrade) request.addEventListener("upgradeneeded", (event) => {
-			upgrade(wrap(request.result), event.oldVersion, event.newVersion, wrap(request.transaction), event);
-		});
-		if (blocked) request.addEventListener("blocked", (event) => blocked(event.oldVersion, event.newVersion, event));
-		openPromise.then((db) => {
-			if (terminated) db.addEventListener("close", () => terminated());
-			if (blocking) db.addEventListener("versionchange", (event) => blocking(event.oldVersion, event.newVersion, event));
-		}).catch(() => {});
-		return openPromise;
-	}
-	var readMethods = [
-		"get",
-		"getKey",
-		"getAll",
-		"getAllKeys",
-		"count"
-	];
-	var writeMethods = [
-		"put",
-		"add",
-		"delete",
-		"clear"
-	];
-	var cachedMethods = {};
-	function getMethod(target, prop) {
-		if (!(target instanceof IDBDatabase && !(prop in target) && typeof prop === "string")) return;
-		if (cachedMethods[prop]) return cachedMethods[prop];
-		const targetFuncName = prop.replace(/FromIndex$/, "");
-		const useIndex = prop !== targetFuncName;
-		const isWrite = writeMethods.includes(targetFuncName);
-		if (!(targetFuncName in (useIndex ? IDBIndex : IDBObjectStore).prototype) || !(isWrite || readMethods.includes(targetFuncName))) return;
-		const method = async function(storeName, ...args) {
-			const tx = this.transaction(storeName, isWrite ? "readwrite" : "readonly");
-			let target = tx.store;
-			if (useIndex) target = target.index(args.shift());
-			return (await Promise.all([target[targetFuncName](...args), isWrite && tx.done]))[0];
-		};
-		return cachedMethods[prop] = method;
-	}
-	replaceTraps((oldTraps) => ({
-		...oldTraps,
-		get: (target, prop, receiver) => getMethod(target, prop) || oldTraps.get(target, prop, receiver),
-		has: (target, prop) => !!getMethod(target, prop) || oldTraps.has(target, prop)
-	}));
-	var advanceMethodProps = [
-		"advance",
-		"continue",
-		"continuePrimaryKey"
-	];
-	var methodMap = {};
-	var advanceResults = new WeakMap();
-	var ittrProxiedCursorToOriginalProxy = new WeakMap();
-	var cursorIteratorTraps = { get(target, prop) {
-		if (!advanceMethodProps.includes(prop)) return target[prop];
-		let cachedFunc = methodMap[prop];
-		if (!cachedFunc) cachedFunc = methodMap[prop] = function(...args) {
-			advanceResults.set(this, ittrProxiedCursorToOriginalProxy.get(this)[prop](...args));
-		};
-		return cachedFunc;
-	} };
-	async function* iterate(...args) {
-		let cursor = this;
-		if (!(cursor instanceof IDBCursor)) cursor = await cursor.openCursor(...args);
-		if (!cursor) return;
-		cursor = cursor;
-		const proxiedCursor = new Proxy(cursor, cursorIteratorTraps);
-		ittrProxiedCursorToOriginalProxy.set(proxiedCursor, cursor);
-		reverseTransformCache.set(proxiedCursor, unwrap(cursor));
-		while (cursor) {
-			yield proxiedCursor;
-			cursor = await (advanceResults.get(proxiedCursor) || cursor.continue());
-			advanceResults.delete(proxiedCursor);
-		}
-	}
-	function isIteratorProp(target, prop) {
-		return prop === Symbol.asyncIterator && instanceOfAny(target, [
-			IDBIndex,
-			IDBObjectStore,
-			IDBCursor
-		]) || prop === "iterate" && instanceOfAny(target, [IDBIndex, IDBObjectStore]);
-	}
-	replaceTraps((oldTraps) => ({
-		...oldTraps,
-		get(target, prop, receiver) {
-			if (isIteratorProp(target, prop)) return iterate;
-			return oldTraps.get(target, prop, receiver);
-		},
-		has(target, prop) {
-			return isIteratorProp(target, prop) || oldTraps.has(target, prop);
-		}
-	}));
-	var dbPromise = null;
-	function db() {
-		dbPromise ??= openDB("chess-pro-coach", 2, {
-			upgrade(database, oldVersion) {
-				if (oldVersion < 1) database.createObjectStore("binaries");
-				if (oldVersion < 2) database.createObjectStore("explorer");
-			},
-			blocking(_current, _blocked, event) {
-				event.target.close();
-				dbPromise = null;
-			},
-			terminated() {
-				dbPromise = null;
-			}
-		}).catch((error) => {
-			dbPromise = null;
-			throw error;
-		});
-		return dbPromise;
-	}
-	async function getBinary(sha256) {
-		return (await db()).get("binaries", sha256);
-	}
-	async function putBinary(sha256, data) {
-		await (await db()).put("binaries", data, sha256);
-	}
-	async function getExplorer(key) {
-		return (await db()).get("explorer", key);
-	}
-	async function putExplorer(key, value) {
-		await (await db()).put("explorer", value, key);
-	}
+	var opposite$1 = (color) => color === "w" ? "b" : "w";
 	var ENDPOINT = "https://explorer.lichess.org/lichess";
 	var CACHE_MS = 2592e6;
 	var RATE_LIMIT_PAUSE_MS = 6e4;
@@ -4389,7 +4591,7 @@
 				recentGames: "0"
 			});
 			try {
-				const { status, data } = await requestJson(`${ENDPOINT}?${query}`, { Authorization: `Bearer ${this.token}` });
+				const { status, data } = await requestJson(`${ENDPOINT}?${query}`, { headers: { Authorization: `Bearer ${this.token}` } });
 				if (status === 401 || status === 403) this.problem = "Lichess не принял токен: проверьте его в настройках.";
 				else if (status === 429) this.pausedUntil = Date.now() + RATE_LIMIT_PAUSE_MS;
 				if (status !== 200) return null;
@@ -4449,8 +4651,8 @@
 		}
 	}
 	var SQUARES = 64;
-	var PIECES = 12;
-	var TOKENS_PER_POSITION = 512 * PIECES;
+	var PIECES$2 = 12;
+	var TOKENS_PER_POSITION = 512 * PIECES$2;
 	var MOVE_LOGITS = 4352;
 	var PIECE_ORDER = "pnbrqk";
 	function writeBoard(fen, slot, out) {
@@ -4467,7 +4669,7 @@
 				const lower = symbol.toLowerCase();
 				const isBlackPiece = symbol === lower;
 				const channel = PIECE_ORDER.indexOf(lower) + (isBlackPiece === black ? 0 : 6);
-				out[(rank * 8 + file) * 8 * PIECES + slot * PIECES + channel] = 1;
+				out[(rank * 8 + file) * 8 * PIECES$2 + slot * PIECES$2 + channel] = 1;
 				file += 1;
 			}
 		});
@@ -5193,143 +5395,20 @@
 			this.listeners.forEach((listener) => listener());
 		}
 	};
-	var t, r, u, o$1 = Object.is, i = 0, f$1 = [], c = [], e = n, a$1 = e.__r, v = e.diffed, l = e.__c, h = e.unmount;
-	function m(n) {
-		var u = t++;
-		e.__h && e.__h(r, u, i || n), i = 0;
-		var o = r.__H || (r.__H = {
-			__: [],
-			__h: []
-		});
-		return o.__[u] || (o.__[u] = {});
-	}
-	function s(n) {
-		return i = 1, p(D, n);
-	}
-	function p(n, t, u) {
-		var i, f = m(2);
-		return f.t = n, f.__c || (f.__ = [u ? u(t) : D(void 0, t), function(n) {
-			var t = (f.__N || f.__)[0], r = f.t(t, n);
-			o$1(t, r) || (f.__N = [r, f.__[1]], f.__c.setState({}));
-		}], f.__c = r, r.__f || (r.__f = !0, r.shouldComponentUpdate = (i = r.shouldComponentUpdate, function(n, t, r) {
-			var u = this.__H;
-			if (!u) return !0;
-			var f = !1, c = this.props != n;
-			if (u.__.some(function(n) {
-				n.__N && (f = !0, o$1(n.__[0], n.__N[0]) || (c = !0));
-			}), i) {
-				var e = i.call(this, n, t, r);
-				return f ? e || c : e;
-			}
-			return !f || c;
-		}))), f.__;
-	}
-	function y(n, t) {
-		var u = m(3);
-		!e.__s && C(u.__H, t) && (u.__P = !0, u.__ = n, u.u = t, r.__H.__h.push(u));
-	}
-	function _(n) {
-		return i = 5, A(function() {
-			return { current: n };
-		}, []);
-	}
-	function A(n, t) {
-		var r = m(7);
-		return C(r.__H, t) && (r.__ = n(), r.__H = t), r.__;
-	}
-	function x(n) {
-		for (var t, r = [], u = function() {
-			try {
-				z(t);
-			} catch (u) {
-				n ? e.__e(u, { __: (t = t.__P) && t.__v }) : (t.__c = function() {
-					throw u;
-				}, r.push(t));
-			}
-		}; t = c.shift();) u();
-		c = r;
-	}
-	function O() {
-		var n;
-		do
-			for (x(1); n = f$1.shift();) {
-				var t = n.__H;
-				if (n.__P && t) try {
-					t.__h.some(z), t.__h.some(B), t.__h = [];
-				} catch (r) {
-					t.__h = [], e.__e(r, n.__v);
-				}
-			}
-		while (c.length);
-	}
-	e.__k = x, e.__r = function(n) {
-		a$1 && a$1(n);
-		var u = n.__c, o = u.__H;
-		o && (r == u ? u.__h = [] : (o.__h.some(z), o.__h.some(B)), o.__h = [], o.__.some(function(n) {
-			n.__N && (n.__ = n.__N), n.u = n.__N = void 0;
-		})), r = u, t = 0;
-	}, e.diffed = function(n) {
-		v && v(n);
-		var t = n.__c;
-		t && t.__H && (t.__H.__h.length && k(f$1.push(t)), t.__H.__.some(function(n) {
-			n.u && (n.__H = n.u);
-		})), r = null;
-	}, e.__c = function(n, t) {
-		t.some(function(n) {
-			try {
-				n.__h.some(z), n.__h = n.__h.filter(function(n) {
-					return !n.__ || B(n);
-				});
-			} catch (t) {
-				n.__h = [function() {
-					throw t;
-				}];
-			}
-		}), l && l(n, t);
-	}, e.unmount = function(n) {
-		h && h(n);
-		var t, r, u = n.__c;
-		u && u.__H && (u.__H.__.some(function(u) {
-			try {
-				if (u.__P && u.__c) {
-					if (void 0 === r) {
-						for (r = n.__; r && (!r.__c || !r.__c.__P);) r = r.__;
-						r = r && r.__c;
-					}
-					u.__P = r, k(c.push(u));
-				} else z(u);
-			} catch (n) {
-				t = n;
-			}
-		}), u.__H = void 0, t && e.__e(t, u.__v));
-	};
-	var P = "function" == typeof requestAnimationFrame;
-	function g(n) {
-		var t = function() {
-			clearTimeout(r), P && cancelAnimationFrame(u), setTimeout(n);
-		}, r = setTimeout(t, 35), u = P && requestAnimationFrame(t);
-	}
-	function k(n) {
-		1 != n && u == e.requestAnimationFrame || ((u = e.requestAnimationFrame) || g)(O);
-	}
-	function z(n) {
-		var t = n.__c;
-		"function" == typeof t && (n.__c = void 0, t());
-	}
-	function B(n) {
-		n.__c = n.__();
-	}
-	function C(n, t) {
-		return !n || n.length != t.length || t.some(function(t, r) {
-			return !o$1(t, n[r]);
-		});
-	}
-	function D(n, t) {
-		return "function" == typeof t ? t(n) : t;
-	}
-	var david_default = "data:image/png;base64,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";
-	var f = Symbol.for("pv"), o = 0;
-	function a(t, e, n$1, u, a, i) {
+	var bB_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><g fill=\"none\" fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><g fill=\"#000\" stroke-linecap=\"butt\"><path d=\"M9 36c3.4-1 10.1.4 13.5-2 3.4 2.4 10.1 1 13.5 2 0 0 1.6.5 3 2-.7 1-1.6 1-3 .5-3.4-1-10.1.5-13.5-1-3.4 1.5-10.1 0-13.5 1-1.4.5-2.3.5-3-.5 1.4-2 3-2 3-2z\"/><path d=\"M15 32c2.5 2.5 12.5 2.5 15 0 .5-1.5 0-2 0-2 0-2.5-2.5-4-2.5-4 5.5-1.5 6-11.5-5-15.5-11 4-10.5 14-5 15.5 0 0-2.5 1.5-2.5 4 0 0-.5.5 0 2z\"/><path d=\"M25 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0z\"/></g><path stroke=\"#ececec\" stroke-linejoin=\"miter\" d=\"M17.5 26h10M15 30h15m-7.5-14.5v5M20 18h5\"/></g></svg>";
+	var bK_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" viewBox=\"0 0 45 45\"><g fill=\"none\" fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><path stroke-linejoin=\"miter\" d=\"M22.5 11.6V6\"/><path fill=\"#000\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\" d=\"M22.5 25s4.5-7.5 3-10.5c0 0-1-2.5-3-2.5s-3 2.5-3 2.5c-1.5 3 3 10.5 3 10.5\"/><path fill=\"#000\" d=\"M11.5 37a22.3 22.3 0 0 0 21 0v-7s9-4.5 6-10.5c-4-6.5-13.5-3.5-16 4V27v-3.5c-3.5-7.5-13-10.5-16-4-3 6 5 10 5 10z\"/><path stroke-linejoin=\"miter\" d=\"M20 8h5\"/><path stroke=\"#ececec\" d=\"M32 29.5s8.5-4 6-9.7C34.1 14 25 18 22.5 24.6v2.1-2.1C20 18 9.9 14 7 19.9c-2.5 5.6 4.8 9 4.8 9\"/><path stroke=\"#ececec\" d=\"M11.5 30c5.5-3 15.5-3 21 0m-21 3.5c5.5-3 15.5-3 21 0m-21 3.5c5.5-3 15.5-3 21 0\"/></g></svg>";
+	var bN_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><g fill=\"none\" fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><path fill=\"#000\" d=\"M22 10c10.5 1 16.5 8 16 29H15c0-9 10-6.5 8-21\"/><path fill=\"#000\" d=\"M24 18c.38 2.91-5.55 7.37-8 9-3 2-2.82 4.34-5 4-1.04-.94 1.41-3.04 0-3-1 0 .19 1.23-1 2-1 0-4 1-4-4 0-2 6-12 6-12s1.89-1.9 2-3.5c-.73-1-.5-2-.5-3 1-1 3 2.5 3 2.5h2s.78-2 2.5-3c1 0 1 3 1 3\"/><path fill=\"#ececec\" stroke=\"#ececec\" d=\"M9.5 25.5a.5.5 0 1 1-1 0 .5.5 0 1 1 1 0m5.43-9.75a.5 1.5 30 1 1-.86-.5.5 1.5 30 1 1 .86.5\"/><path fill=\"#ececec\" stroke=\"none\" d=\"m24.55 10.4-.45 1.45.5.15c3.15 1 5.65 2.49 7.9 6.75S35.75 29.06 35.25 39l-.05.5h2.25l.05-.5c.5-10.06-.88-16.85-3.25-21.34s-5.79-6.64-9.19-7.16z\"/></g></svg>";
+	var bP_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><path stroke=\"#000\" stroke-linecap=\"round\" stroke-width=\"1.5\" d=\"M22.5 9a4 4 0 0 0-3.22 6.38 6.48 6.48 0 0 0-.87 10.65c-3 1.06-7.41 5.55-7.41 13.47h23c0-7.92-4.41-12.41-7.41-13.47a6.46 6.46 0 0 0-.87-10.65A4.01 4.01 0 0 0 22.5 9z\"/></svg>";
+	var bQ_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><g fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><g stroke=\"none\"><circle cx=\"6\" cy=\"12\" r=\"2.75\"/><circle cx=\"14\" cy=\"9\" r=\"2.75\"/><circle cx=\"22.5\" cy=\"8\" r=\"2.75\"/><circle cx=\"31\" cy=\"9\" r=\"2.75\"/><circle cx=\"39\" cy=\"12\" r=\"2.75\"/></g><path stroke-linecap=\"butt\" d=\"M9 26c8.5-1.5 21-1.5 27 0l2.5-12.5L31 25l-.3-14.1-5.2 13.6-3-14.5-3 14.5-5.2-13.6L14 25 6.5 13.5z\"/><path stroke-linecap=\"butt\" d=\"M9 26c0 2 1.5 2 2.5 4 1 1.5 1 1 .5 3.5-1.5 1-1.5 2.5-1.5 2.5-1.5 1.5.5 2.5.5 2.5 6.5 1 16.5 1 23 0 0 0 1.5-1 0-2.5 0 0 .5-1.5-1-2.5-.5-2.5-.5-2 .5-3.5 1-2 2.5-2 2.5-4-8.5-1.5-18.5-1.5-27 0z\"/><path fill=\"none\" stroke-linecap=\"butt\" d=\"M11 38.5a35 35 1 0 0 23 0\"/><path fill=\"none\" stroke=\"#ececec\" d=\"M11 29a35 35 1 0 1 23 0m-21.5 2.5h20m-21 3a35 35 1 0 0 22 0m-23 3a35 35 1 0 0 24 0\"/></g></svg>";
+	var bR_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><g fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><path stroke-linecap=\"butt\" d=\"M9 39h27v-3H9zm3.5-7 1.5-2.5h17l1.5 2.5zm-.5 4v-4h21v4z\"/><path stroke-linecap=\"butt\" stroke-linejoin=\"miter\" d=\"M14 29.5v-13h17v13z\"/><path stroke-linecap=\"butt\" d=\"M14 16.5 11 14h23l-3 2.5zM11 14V9h4v2h5V9h5v2h5V9h4v5z\"/><path fill=\"none\" stroke=\"#ececec\" stroke-linejoin=\"miter\" stroke-width=\"1\" d=\"M12 35.5h21m-20-4h19m-18-2h17m-17-13h17M11 14h23\"/></g></svg>";
+	var wB_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><g fill=\"none\" fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><g fill=\"#fff\" stroke-linecap=\"butt\"><path d=\"M9 36c3.39-.97 10.11.43 13.5-2 3.39 2.43 10.11 1.03 13.5 2 0 0 1.65.54 3 2-.68.97-1.65.99-3 .5-3.39-.97-10.11.46-13.5-1-3.39 1.46-10.11.03-13.5 1-1.35.49-2.32.47-3-.5 1.35-1.94 3-2 3-2z\"/><path d=\"M15 32c2.5 2.5 12.5 2.5 15 0 .5-1.5 0-2 0-2 0-2.5-2.5-4-2.5-4 5.5-1.5 6-11.5-5-15.5-11 4-10.5 14-5 15.5 0 0-2.5 1.5-2.5 4 0 0-.5.5 0 2z\"/><path d=\"M25 8a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0z\"/></g><path stroke-linejoin=\"miter\" d=\"M17.5 26h10M15 30h15m-7.5-14.5v5M20 18h5\"/></g></svg>";
+	var wK_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" viewBox=\"0 0 45 45\"><g fill=\"none\" fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><path stroke-linejoin=\"miter\" d=\"M22.5 11.63V6M20 8h5\"/><path fill=\"#fff\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\" d=\"M22.5 25s4.5-7.5 3-10.5c0 0-1-2.5-3-2.5s-3 2.5-3 2.5c-1.5 3 3 10.5 3 10.5\"/><path fill=\"#fff\" d=\"M11.5 37c5.5 3.5 15.5 3.5 21 0v-7s9-4.5 6-10.5c-4-6.5-13.5-3.5-16 4V27v-3.5c-3.5-7.5-13-10.5-16-4-3 6 5 10 5 10z\"/><path d=\"M11.5 30c5.5-3 15.5-3 21 0m-21 3.5c5.5-3 15.5-3 21 0m-21 3.5c5.5-3 15.5-3 21 0\"/></g></svg>";
+	var wN_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><g fill=\"none\" fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><path fill=\"#fff\" d=\"M22 10c10.5 1 16.5 8 16 29H15c0-9 10-6.5 8-21\"/><path fill=\"#fff\" d=\"M24 18c.38 2.91-5.55 7.37-8 9-3 2-2.82 4.34-5 4-1.042-.94 1.41-3.04 0-3-1 0 .19 1.23-1 2-1 0-4.003 1-4-4 0-2 6-12 6-12s1.89-1.9 2-3.5c-.73-.994-.5-2-.5-3 1-1 3 2.5 3 2.5h2s.78-1.992 2.5-3c1 0 1 3 1 3\"/><path fill=\"#000\" d=\"M9.5 25.5a.5.5 0 1 1-1 0 .5.5 0 1 1 1 0m5.433-9.75a.5 1.5 30 1 1-.866-.5.5 1.5 30 1 1 .866.5\"/></g></svg>";
+	var wP_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><path fill=\"#fff\" stroke=\"#000\" stroke-linecap=\"round\" stroke-width=\"1.5\" d=\"M22.5 9c-2.21 0-4 1.79-4 4 0 .89.29 1.71.78 2.38C17.33 16.5 16 18.59 16 21c0 2.03.94 3.84 2.41 5.03-3 1.06-7.41 5.55-7.41 13.47h23c0-7.92-4.41-12.41-7.41-13.47 1.47-1.19 2.41-3 2.41-5.03 0-2.41-1.33-4.5-3.28-5.62.49-.67.78-1.49.78-2.38 0-2.21-1.79-4-4-4z\"/></svg>";
+	var wQ_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><g fill=\"#fff\" fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><path d=\"M8 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0m16.5-4.5a2 2 0 1 1-4 0 2 2 0 1 1 4 0M41 12a2 2 0 1 1-4 0 2 2 0 1 1 4 0M16 8.5a2 2 0 1 1-4 0 2 2 0 1 1 4 0M33 9a2 2 0 1 1-4 0 2 2 0 1 1 4 0\"/><path stroke-linecap=\"butt\" d=\"M9 26c8.5-1.5 21-1.5 27 0l2-12-7 11V11l-5.5 13.5-3-15-3 15-5.5-14V25L7 14z\"/><path stroke-linecap=\"butt\" d=\"M9 26c0 2 1.5 2 2.5 4 1 1.5 1 1 .5 3.5-1.5 1-1.5 2.5-1.5 2.5-1.5 1.5.5 2.5.5 2.5 6.5 1 16.5 1 23 0 0 0 1.5-1 0-2.5 0 0 .5-1.5-1-2.5-.5-2.5-.5-2 .5-3.5 1-2 2.5-2 2.5-4-8.5-1.5-18.5-1.5-27 0z\"/><path fill=\"none\" d=\"M11.5 30c3.5-1 18.5-1 22 0M12 33.5c6-1 15-1 21 0\"/></g></svg>";
+	var wR_default = "<svg xmlns=\"http://www.w3.org/2000/svg\" style=\"color-scheme:light only\" width=\"45\" height=\"45\" viewBox=\"0 0 45 45\"><g fill=\"#fff\" fill-rule=\"evenodd\" stroke=\"#000\" stroke-linecap=\"round\" stroke-linejoin=\"round\" stroke-width=\"1.5\"><path stroke-linecap=\"butt\" d=\"M9 39h27v-3H9zm3-3v-4h21v4zm-1-22V9h4v2h5V9h5v2h5V9h4v5\"/><path d=\"m34 14-3 3H14l-3-3\"/><path stroke-linecap=\"butt\" stroke-linejoin=\"miter\" d=\"M31 17v12.5H14V17\"/><path d=\"m31 29.5 1.5 2.5h-20l1.5-2.5\"/><path fill=\"none\" stroke-linejoin=\"miter\" d=\"M11 14h23\"/></g></svg>";
+	var f$1 = Symbol.for("pv"), o$1 = 0;
+	function a$1(t, e, n$1, u, a, i) {
 		e || (e = {});
 		var c, l, p = e;
 		if ("ref" in p && "function" != typeof t) for (l in p = {}, e) "ref" == l ? c = e[l] : p[l] = e[l];
@@ -5343,8 +5422,8 @@
 			__b: 0,
 			__e: null,
 			__c: null,
-			constructor: f,
-			__v: --o,
+			constructor: f$1,
+			__v: --o$1,
 			__i: -1,
 			__u: 0
 		};
@@ -5414,24 +5493,24 @@
 	};
 	function BadgeIcon({ badge }) {
 		const { labelRu, color } = BADGES[badge];
-		return a("svg", {
+		return a$1("svg", {
 			class: "badge",
 			viewBox: "0 0 20 20",
 			role: "img",
 			"aria-label": labelRu,
 			children: [
-				a("title", { children: labelRu }),
-				a("circle", {
+				a$1("title", { children: labelRu }),
+				a$1("circle", {
 					cx: "10",
 					cy: "10",
 					r: "10",
 					fill: color
 				}),
-				PATHS[badge] ? a("path", {
+				PATHS[badge] ? a$1("path", {
 					d: PATHS[badge],
 					fill: "#fff",
 					"fill-rule": "evenodd"
-				}) : a("text", {
+				}) : a$1("text", {
 					x: "10",
 					y: "14.5",
 					"text-anchor": "middle",
@@ -5444,7 +5523,376 @@
 			]
 		});
 	}
-	function formatEval(line, mover) {
+	var PIECES$1 = Object.fromEntries(Object.entries(Object.assign({
+		"../../assets/pieces/bB.svg": bB_default,
+		"../../assets/pieces/bK.svg": bK_default,
+		"../../assets/pieces/bN.svg": bN_default,
+		"../../assets/pieces/bP.svg": bP_default,
+		"../../assets/pieces/bQ.svg": bQ_default,
+		"../../assets/pieces/bR.svg": bR_default,
+		"../../assets/pieces/wB.svg": wB_default,
+		"../../assets/pieces/wK.svg": wK_default,
+		"../../assets/pieces/wN.svg": wN_default,
+		"../../assets/pieces/wP.svg": wP_default,
+		"../../assets/pieces/wQ.svg": wQ_default,
+		"../../assets/pieces/wR.svg": wR_default
+	})).map(([path, svg]) => [path.match(/(\w+)\.svg$/)[1], svg.replace(/^<svg[^>]*>|<\/svg>\s*$/g, "")]));
+	function placementOf(fen) {
+		const result = new Map();
+		fen.split(" ")[0].split("/").forEach((row, index) => {
+			let file = 0;
+			for (const symbol of row) if (/\d/.test(symbol)) file += Number(symbol);
+			else {
+				const isBlack = symbol === symbol.toLowerCase();
+				result.set("abcdefgh"[file] + (8 - index), (isBlack ? "b" : "w") + symbol.toUpperCase());
+				file += 1;
+			}
+		});
+		return result;
+	}
+	function readPlacement(board) {
+		const result = new Map();
+		for (const piece of (board.shadowRoot ?? board).querySelectorAll(".piece")) {
+			const names = [...piece.classList];
+			const type = names.find((name) => /^[wb][pnbrqk]$/.test(name));
+			const square = names.map((name) => name.match(/^square-([1-8])([1-8])$/)).find(Boolean);
+			if (type && square) result.set("abcdefgh"[Number(square[1]) - 1] + square[2], type[0] + type[1].toUpperCase());
+		}
+		return result;
+	}
+	function showsPosition(board, fen) {
+		const expected = placementOf(fen);
+		const actual = readPlacement(board);
+		return actual.size === expected.size && [...expected].every(([square, piece]) => actual.get(square) === piece);
+	}
+	function cellOf(square, flipped) {
+		const file = square.charCodeAt(0) - 97;
+		const rank = Number(square[1]) - 1;
+		return flipped ? {
+			x: 7 - file,
+			y: rank
+		} : {
+			x: file,
+			y: 7 - rank
+		};
+	}
+	function Arrow({ from, to, flipped }) {
+		const a = cellOf(from, flipped);
+		const b = cellOf(to, flipped);
+		const dx = b.x - a.x;
+		const dy = b.y - a.y;
+		const length = Math.hypot(dx, dy);
+		const angle = Math.atan2(dy, dx) * 180 / Math.PI;
+		const tip = length - .05;
+		return a$1("path", {
+			class: "arrow",
+			transform: `translate(${a.x + .5} ${a.y + .5}) rotate(${angle})`,
+			d: `M0.3 -0.11H${tip - .38}V-0.27L${tip} 0L${tip - .38} 0.27V0.11H0.3Z`,
+			fill: "#5fa624",
+			"fill-opacity": "0.85"
+		});
+	}
+	function SceneView({ scene, flipped, virtual }) {
+		const files = "abcdefgh";
+		return a$1("svg", {
+			viewBox: "0 0 8 8",
+			width: "100%",
+			height: "100%",
+			"aria-hidden": "true",
+			children: [
+				virtual && a$1("g", {
+					class: "virtual",
+					children: [Array.from({ length: 64 }, (_, i) => {
+						const x = i % 8;
+						const y = Math.floor(i / 8);
+						return a$1("rect", {
+							x,
+							y,
+							width: "1.01",
+							height: "1.01",
+							fill: (x + y) % 2 ? "#739552" : "#ebecd0"
+						}, i);
+					}), Array.from({ length: 8 }, (_, i) => {
+						const rank = flipped ? i + 1 : 8 - i;
+						const file = files[flipped ? 7 - i : i];
+						return a$1("g", {
+							"font-size": "0.2",
+							"font-weight": "700",
+							"font-family": "Arial, sans-serif",
+							children: [a$1("text", {
+								x: "0.05",
+								y: i + .22,
+								fill: i % 2 ? "#ebecd0" : "#739552",
+								children: rank
+							}), a$1("text", {
+								x: i + .95,
+								y: "7.94",
+								"text-anchor": "end",
+								fill: i % 2 ? "#739552" : "#ebecd0",
+								children: file
+							})]
+						}, `c${i}`);
+					})]
+				}),
+				scene.highlights?.map((square) => {
+					const { x, y } = cellOf(square, flipped);
+					return a$1("rect", {
+						x,
+						y,
+						width: "1",
+						height: "1",
+						fill: "#f5d84a",
+						"fill-opacity": "0.5"
+					}, `h${square}`);
+				}),
+				virtual && [...placementOf(scene.fen)].map(([square, piece]) => {
+					const { x, y } = cellOf(square, flipped);
+					return a$1("svg", {
+						x,
+						y,
+						width: "1",
+						height: "1",
+						viewBox: "0 0 45 45",
+						dangerouslySetInnerHTML: { __html: PIECES$1[piece] }
+					}, `${square}${piece}`);
+				}),
+				scene.arrow && a$1(Arrow, {
+					...scene.arrow,
+					flipped
+				}),
+				scene.badge && a$1(BoardBadge, {
+					...scene.badge,
+					flipped
+				})
+			]
+		});
+	}
+	function BoardBadge({ square, badge, flipped }) {
+		const { x, y } = cellOf(square, flipped);
+		return a$1("svg", {
+			x: Math.min(x + .72, 7.56),
+			y: Math.max(y - .16, .02),
+			width: "0.42",
+			height: "0.42",
+			viewBox: "0 0 20 20",
+			children: a$1(BadgeIcon, { badge })
+		});
+	}
+	var SETTLE_MS = 450;
+	var BoardLayer = class {
+		host;
+		root;
+		scene = null;
+		shownAt = 0;
+		hasMatched = false;
+		board = null;
+		timer;
+		resize = new ResizeObserver(() => this.draw());
+		mutations = new MutationObserver(() => this.draw());
+		constructor(host, root) {
+			this.host = host;
+			this.root = root;
+			host.style.cssText = "position:fixed;display:none;pointer-events:none;z-index:100;";
+			window.addEventListener("scroll", () => this.draw(), {
+				capture: true,
+				passive: true
+			});
+			window.addEventListener("resize", () => this.draw());
+		}
+		show(scene) {
+			this.scene = scene;
+			this.shownAt = Date.now();
+			this.hasMatched = false;
+			this.refresh();
+		}
+		refresh() {
+			const board = this.scene ? document.querySelector(SELECTORS.board) : null;
+			if (board !== this.board) {
+				this.resize.disconnect();
+				this.mutations.disconnect();
+				this.board = board;
+				if (board) {
+					this.resize.observe(board);
+					this.mutations.observe(board, {
+						attributes: true,
+						attributeFilter: ["class"],
+						childList: true,
+						subtree: true
+					});
+				}
+			}
+			this.draw();
+		}
+		draw() {
+			clearTimeout(this.timer);
+			const { scene, board, host } = this;
+			if (!scene || !board?.isConnected) {
+				host.style.display = "none";
+				return;
+			}
+			const box = board.getBoundingClientRect();
+			const matches = !scene.isVariation && showsPosition(board, scene.fen);
+			if (matches) this.hasMatched = true;
+			else if (this.hasMatched) {
+				host.style.display = "none";
+				return;
+			}
+			const waited = Date.now() - this.shownAt;
+			if (!matches && !scene.isVariation && waited < SETTLE_MS) {
+				host.style.display = "none";
+				this.timer = setTimeout(() => this.draw(), SETTLE_MS - waited);
+				return;
+			}
+			if (!host.isConnected) document.body.append(host);
+			Object.assign(host.style, {
+				display: "block",
+				left: `${box.left}px`,
+				top: `${box.top}px`,
+				width: `${box.width}px`,
+				height: `${box.height}px`
+			});
+			J(a$1(SceneView, {
+				scene,
+				flipped: board.classList.contains("flipped"),
+				virtual: !matches
+			}), this.root);
+		}
+	};
+	var t, r, u, o = Object.is, i = 0, f = [], c = [], e = n, a = e.__r, v = e.diffed, l = e.__c, h = e.unmount;
+	function m(n) {
+		var u = t++;
+		e.__h && e.__h(r, u, i || n), i = 0;
+		var o = r.__H || (r.__H = {
+			__: [],
+			__h: []
+		});
+		return o.__[u] || (o.__[u] = {});
+	}
+	function s(n) {
+		return i = 1, p(D, n);
+	}
+	function p(n, t, u) {
+		var i, f = m(2);
+		return f.t = n, f.__c || (f.__ = [u ? u(t) : D(void 0, t), function(n) {
+			var t = (f.__N || f.__)[0], r = f.t(t, n);
+			o(t, r) || (f.__N = [r, f.__[1]], f.__c.setState({}));
+		}], f.__c = r, r.__f || (r.__f = !0, r.shouldComponentUpdate = (i = r.shouldComponentUpdate, function(n, t, r) {
+			var u = this.__H;
+			if (!u) return !0;
+			var f = !1, c = this.props != n;
+			if (u.__.some(function(n) {
+				n.__N && (f = !0, o(n.__[0], n.__N[0]) || (c = !0));
+			}), i) {
+				var e = i.call(this, n, t, r);
+				return f ? e || c : e;
+			}
+			return !f || c;
+		}))), f.__;
+	}
+	function y(n, t) {
+		var u = m(3);
+		!e.__s && C(u.__H, t) && (u.__P = !0, u.__ = n, u.u = t, r.__H.__h.push(u));
+	}
+	function _(n) {
+		return i = 5, A(function() {
+			return { current: n };
+		}, []);
+	}
+	function A(n, t) {
+		var r = m(7);
+		return C(r.__H, t) && (r.__ = n(), r.__H = t), r.__;
+	}
+	function x(n) {
+		for (var t, r = [], u = function() {
+			try {
+				z(t);
+			} catch (u) {
+				n ? e.__e(u, { __: (t = t.__P) && t.__v }) : (t.__c = function() {
+					throw u;
+				}, r.push(t));
+			}
+		}; t = c.shift();) u();
+		c = r;
+	}
+	function O() {
+		var n;
+		do
+			for (x(1); n = f.shift();) {
+				var t = n.__H;
+				if (n.__P && t) try {
+					t.__h.some(z), t.__h.some(B), t.__h = [];
+				} catch (r) {
+					t.__h = [], e.__e(r, n.__v);
+				}
+			}
+		while (c.length);
+	}
+	e.__k = x, e.__r = function(n) {
+		a && a(n);
+		var u = n.__c, o = u.__H;
+		o && (r == u ? u.__h = [] : (o.__h.some(z), o.__h.some(B)), o.__h = [], o.__.some(function(n) {
+			n.__N && (n.__ = n.__N), n.u = n.__N = void 0;
+		})), r = u, t = 0;
+	}, e.diffed = function(n) {
+		v && v(n);
+		var t = n.__c;
+		t && t.__H && (t.__H.__h.length && k(f.push(t)), t.__H.__.some(function(n) {
+			n.u && (n.__H = n.u);
+		})), r = null;
+	}, e.__c = function(n, t) {
+		t.some(function(n) {
+			try {
+				n.__h.some(z), n.__h = n.__h.filter(function(n) {
+					return !n.__ || B(n);
+				});
+			} catch (t) {
+				n.__h = [function() {
+					throw t;
+				}];
+			}
+		}), l && l(n, t);
+	}, e.unmount = function(n) {
+		h && h(n);
+		var t, r, u = n.__c;
+		u && u.__H && (u.__H.__.some(function(u) {
+			try {
+				if (u.__P && u.__c) {
+					if (void 0 === r) {
+						for (r = n.__; r && (!r.__c || !r.__c.__P);) r = r.__;
+						r = r && r.__c;
+					}
+					u.__P = r, k(c.push(u));
+				} else z(u);
+			} catch (n) {
+				t = n;
+			}
+		}), u.__H = void 0, t && e.__e(t, u.__v));
+	};
+	var P = "function" == typeof requestAnimationFrame;
+	function g(n) {
+		var t = function() {
+			clearTimeout(r), P && cancelAnimationFrame(u), setTimeout(n);
+		}, r = setTimeout(t, 35), u = P && requestAnimationFrame(t);
+	}
+	function k(n) {
+		1 != n && u == e.requestAnimationFrame || ((u = e.requestAnimationFrame) || g)(O);
+	}
+	function z(n) {
+		var t = n.__c;
+		"function" == typeof t && (n.__c = void 0, t());
+	}
+	function B(n) {
+		n.__c = n.__();
+	}
+	function C(n, t) {
+		return !n || n.length != t.length || t.some(function(t, r) {
+			return !o(t, n[r]);
+		});
+	}
+	function D(n, t) {
+		return "function" == typeof t ? t(n) : t;
+	}
+	function evalText(line, mover) {
 		const side = mover === "w" ? 1 : -1;
 		if (line.mateIn === 0) return mover === "w" ? "1-0" : "0-1";
 		if (line.mateIn !== null) {
@@ -5455,6 +5903,2067 @@
 		const text = Math.abs(pawns).toFixed(1).replace(".", ",");
 		if (text === "0,0") return text;
 		return (pawns > 0 ? "+" : "−") + text;
+	}
+	var VALUE = {
+		p: 1,
+		n: 3,
+		b: 3,
+		r: 5,
+		q: 9,
+		k: 100
+	};
+	var opposite = (color) => color === "w" ? "b" : "w";
+	var fileOf = (square) => square.charCodeAt(0) - 97;
+	var rankOf = (square) => Number(square[1]);
+	var relativeRank = (square, color) => color === "w" ? rankOf(square) : 9 - rankOf(square);
+	var squareAt = (file, rank) => file >= 0 && file < 8 && rank >= 1 && rank <= 8 ? "abcdefgh"[file] + rank : null;
+	var distance = (a, b) => Math.max(Math.abs(fileOf(a) - fileOf(b)), Math.abs(rankOf(a) - rankOf(b)));
+	var STRAIGHT = [
+		[1, 0],
+		[-1, 0],
+		[0, 1],
+		[0, -1]
+	];
+	var DIAGONAL = [
+		[1, 1],
+		[1, -1],
+		[-1, 1],
+		[-1, -1]
+	];
+	var KNIGHT = [
+		[1, 2],
+		[2, 1],
+		[2, -1],
+		[1, -2],
+		[-1, -2],
+		[-2, -1],
+		[-2, 1],
+		[-1, 2]
+	];
+	var SLIDES = {
+		b: DIAGONAL,
+		r: STRAIGHT,
+		q: [...STRAIGHT, ...DIAGONAL]
+	};
+	var Board = class Board {
+		cells;
+		constructor(cells) {
+			this.cells = cells;
+		}
+		static fromFen(fen) {
+			const cells = new Map();
+			fen.split(" ")[0].split("/").forEach((row, index) => {
+				let file = 0;
+				for (const symbol of row) {
+					if (/\d/.test(symbol)) {
+						file += Number(symbol);
+						continue;
+					}
+					const type = symbol.toLowerCase();
+					cells.set(squareAt(file, 8 - index), {
+						type,
+						color: symbol === type ? "b" : "w"
+					});
+					file += 1;
+				}
+			});
+			return new Board(cells);
+		}
+		get(square) {
+			return this.cells.get(square);
+		}
+		pieces(color, type) {
+			return [...this.cells].filter(([, piece]) => piece.color === color && (!type || piece.type === type)).map(([square, piece]) => ({
+				type: piece.type,
+				square
+			}));
+		}
+		king(color) {
+			return this.pieces(color, "k")[0].square;
+		}
+		attacks(square) {
+			const piece = this.cells.get(square);
+			if (!piece) return [];
+			const file = fileOf(square);
+			const rank = rankOf(square);
+			const step = (directions) => directions.map(([df, dr]) => squareAt(file + df, rank + dr)).filter((s) => s !== null);
+			if (piece.type === "n") return step(KNIGHT);
+			if (piece.type === "k") return step([...STRAIGHT, ...DIAGONAL]);
+			if (piece.type === "p") {
+				const forward = piece.color === "w" ? 1 : -1;
+				return step([[1, forward], [-1, forward]]);
+			}
+			return SLIDES[piece.type].flatMap((direction) => {
+				const ray = [];
+				for (const target of this.ray(square, direction)) {
+					ray.push(target);
+					if (this.cells.has(target)) break;
+				}
+				return ray;
+			});
+		}
+		attackers(square, color) {
+			return this.pieces(color).filter((piece) => this.attacks(piece.square).includes(square));
+		}
+		inCheck(color) {
+			return this.attackers(this.king(color), opposite(color)).length > 0;
+		}
+		move(from, to) {
+			const cells = new Map(this.cells);
+			cells.set(to, cells.get(from));
+			cells.delete(from);
+			return new Board(cells);
+		}
+		exchange(target, by) {
+			const victim = this.cells.get(target);
+			if (!victim || victim.color === by) return 0;
+			const attackers = this.attackers(target, by).sort((a, b) => VALUE[a.type] - VALUE[b.type]);
+			for (const attacker of attackers) {
+				const next = this.move(attacker.square, target);
+				if (next.inCheck(by)) continue;
+				return Math.max(0, VALUE[victim.type] - next.exchange(target, opposite(by)));
+			}
+			return 0;
+		}
+		lines(color) {
+			const result = [];
+			for (const slider of this.pieces(color)) for (const direction of SLIDES[slider.type] ?? []) {
+				const [front, behind] = [...this.ray(slider.square, direction)].filter((square) => this.cells.has(square));
+				if (!front || !behind) continue;
+				const a = this.cells.get(front);
+				const b = this.cells.get(behind);
+				if (a.color === color || b.color === color) continue;
+				result.push({
+					slider,
+					front: {
+						type: a.type,
+						square: front
+					},
+					behind: {
+						type: b.type,
+						square: behind
+					}
+				});
+			}
+			return result;
+		}
+		pinned(color) {
+			return this.lines(opposite(color)).filter((line) => line.behind.type === "k");
+		}
+		material(color) {
+			const sum = (side) => this.pieces(side).reduce((total, p) => total + (p.type === "k" ? 0 : VALUE[p.type]), 0);
+			return sum(color) - sum(opposite(color));
+		}
+		isPassed(square, color) {
+			return !this.pieces(opposite(color), "p").some((pawn) => Math.abs(fileOf(pawn.square) - fileOf(square)) <= 1 && relativeRank(pawn.square, color) > relativeRank(square, color));
+		}
+		pawnFiles(color) {
+			return this.pieces(color, "p").map((pawn) => fileOf(pawn.square));
+		}
+		isClear(from, to) {
+			const df = fileOf(to) - fileOf(from);
+			const dr = rankOf(to) - rankOf(from);
+			if (df !== 0 && dr !== 0 && Math.abs(df) !== Math.abs(dr)) return false;
+			for (const square of this.ray(from, [Math.sign(df), Math.sign(dr)])) {
+				if (square === to) return true;
+				if (this.cells.has(square)) return false;
+			}
+			return false;
+		}
+		isEndgame() {
+			const heavy = (color) => this.pieces(color).filter((p) => p.type !== "k" && p.type !== "p");
+			const all = [...heavy("w"), ...heavy("b")];
+			const points = all.reduce((sum, p) => sum + VALUE[p.type], 0);
+			return all.some((p) => p.type === "q") ? points <= 20 && all.length <= 2 : points <= 26;
+		}
+		*ray(from, [df, dr]) {
+			if (df === 0 && dr === 0) return;
+			let file = fileOf(from) + df;
+			let rank = rankOf(from) + dr;
+			for (let square = squareAt(file, rank); square; square = squareAt(file, rank)) {
+				yield square;
+				file += df;
+				rank += dr;
+			}
+		}
+	};
+	var HOME_MINORS = {
+		w: {
+			b1: "n",
+			g1: "n",
+			c1: "b",
+			f1: "b"
+		},
+		b: {
+			b8: "n",
+			g8: "n",
+			c8: "b",
+			f8: "b"
+		}
+	};
+	var CENTER = [
+		"d4",
+		"e4",
+		"d5",
+		"e5"
+	];
+	var LONG_DIAGONALS = [[
+		"a1",
+		"b2",
+		"c3",
+		"d4",
+		"e5",
+		"f6",
+		"g7",
+		"h8"
+	], [
+		"h1",
+		"g2",
+		"f3",
+		"e4",
+		"d5",
+		"c6",
+		"b7",
+		"a8"
+	]];
+	var FORK_CODE = {
+		n: "fork_knight",
+		b: "fork_bishop",
+		r: "fork_rook",
+		q: "fork_queen",
+		p: "fork_pawn",
+		k: "fork_king"
+	};
+	var parseUci = (uci) => ({
+		from: uci.slice(0, 2),
+		to: uci.slice(2, 4),
+		promotion: uci[4]
+	});
+	function passMove(fen) {
+		const parts = fen.split(" ");
+		parts[1] = opposite(parts[1]);
+		parts[3] = "-";
+		try {
+			const chess = new Chess(parts.join(" "));
+			const waiting = opposite(chess.turn());
+			return Board.fromFen(fen).inCheck(waiting) ? null : chess;
+		} catch {
+			return null;
+		}
+	}
+	var hasMateInOne = (chess) => chess !== null && chess.moves().some((san) => san.endsWith("#"));
+	var has = (list, square) => list.some((piece) => piece.square === square);
+	var Detector = class {
+		move;
+		context;
+		found = [];
+		me;
+		foe;
+		before;
+		after;
+		chessAfter;
+		piece;
+		isSafe;
+		inOpening;
+		givesCheck;
+		constructor(move, context) {
+			this.move = move;
+			this.context = context;
+			this.me = move.color;
+			this.foe = opposite(move.color);
+			this.before = Board.fromFen(move.before);
+			this.after = Board.fromFen(move.after);
+			this.chessAfter = new Chess(move.after);
+			this.piece = {
+				type: move.promotion ?? move.piece,
+				square: move.to
+			};
+			this.isSafe = this.after.exchange(move.to, this.foe) === 0;
+			this.inOpening = (context.ply ?? 99) <= 24;
+			this.givesCheck = this.chessAfter.isCheck();
+		}
+		run() {
+			if (this.endings()) return this.found;
+			this.checks();
+			this.captures();
+			this.promotions();
+			this.doubleAttacks();
+			this.lineTactics();
+			this.threats();
+			this.combinations();
+			this.defence();
+			this.king();
+			this.development();
+			this.activity();
+			this.pawns();
+			this.blunders();
+			return this.found;
+		}
+		add(code, piece, targets) {
+			this.found.push({
+				code,
+				...piece && { piece },
+				...targets && { targets }
+			});
+		}
+		foePieces(...types) {
+			return this.after.pieces(this.foe).filter((p) => types.length === 0 || types.includes(p.type));
+		}
+		endings() {
+			if (this.chessAfter.isCheckmate()) {
+				const king = this.after.king(this.foe);
+				const checkers = this.after.attackers(king, this.me);
+				const around = this.after.attacks(king);
+				const [checker] = checkers;
+				if (relativeRank(king, this.foe) === 1 && checker && (checker.type === "r" || checker.type === "q") && rankOf(checker.square) === rankOf(king) && around.filter((square) => relativeRank(square, this.foe) === 2).every((square) => this.after.get(square)?.color === this.foe)) this.add("back_rank_mate", checker);
+				else if (checker?.type === "n" && around.every((square) => this.after.get(square)?.color === this.foe)) this.add("smothered_mate", checker);
+				else if (checker?.type === "p") this.add("pawn_mate", checker);
+				else if (checker?.type === "q" && distance(checker.square, king) === 1) this.add("supported_queen_mate", checker);
+				else this.add("checkmate", checker);
+				return true;
+			}
+			if (this.chessAfter.isStalemate()) this.add("stalemate");
+			else if (this.chessAfter.isInsufficientMaterial()) this.add("dead_draw");
+			if (this.context.isRepetition) this.add("repetition");
+			return this.chessAfter.isStalemate();
+		}
+		checks() {
+			if (!this.givesCheck) return;
+			const checkers = this.after.attackers(this.after.king(this.foe), this.me);
+			if (checkers.length > 1) this.add("double_check");
+			else if (checkers[0].square !== this.move.to && !this.move.isKingsideCastle() && !this.move.isQueensideCastle()) this.add("discovered_check", checkers[0]);
+			else this.add("check", this.piece);
+		}
+		captures() {
+			const { captured, to, from, piece } = this.move;
+			if (!captured) return;
+			const victim = {
+				type: captured,
+				square: to
+			};
+			if (this.move.isEnPassant()) this.add("en_passant");
+			const isRecapture = this.context.previous?.captured && this.context.previous.to === to;
+			if (isRecapture) this.add("recapture", victim);
+			const answer = this.after.exchange(to, this.foe);
+			const recapturable = this.after.attackers(to, this.foe).length > 0;
+			const profit = VALUE[captured] - answer;
+			const { lost } = this.context.previous ?? {};
+			const isGain = isRecapture ? lost !== void 0 && profit - VALUE[lost] >= 2 : profit > 0;
+			if (isGain) {
+				if (answer === 0) this.add(captured === "p" ? "wins_free_pawn" : "wins_free_piece", victim);
+				else if (captured === "r" && VALUE[piece] === 3) this.add("wins_exchange", victim);
+				else this.add("wins_material", victim);
+			}
+			if (!isGain && VALUE[captured] === VALUE[piece] && (recapturable || isRecapture) && captured !== "p") {
+				this.add(captured === "q" ? "trade_queens" : captured === "r" ? "trade_rooks" : "trade_minors");
+				if (this.before.material(this.me) >= 3) this.add("simplifies_ahead");
+				const bishops = [...this.after.pieces("w", "b"), ...this.after.pieces("b", "b")];
+				const others = [...this.after.pieces("w"), ...this.after.pieces("b")].filter((p) => ![
+					"k",
+					"p",
+					"b"
+				].includes(p.type) && p.square !== to);
+				const [first, second] = bishops;
+				const shade = (p) => (fileOf(p.square) + rankOf(p.square)) % 2;
+				if (others.length === 0 && bishops.length === 2 && this.after.get(first.square).color !== this.after.get(second.square).color && shade(first) !== shade(second)) this.add("opposite_bishops");
+			}
+			if (piece === "b" && captured === "n" && recapturable && this.before.pieces(this.me, "b").length === 2 && this.before.pieces(this.foe, "b").length === 2) this.add("gives_bishop_pair");
+			if (piece === "n" && captured === "b" && this.before.pieces(this.foe, "b").length === 2 && this.before.pieces(this.me, "b").length === 2) this.add("breaks_bishop_pair");
+			if (piece === "p" && Math.abs(fileOf(to) - 3.5) < Math.abs(fileOf(from) - 3.5) && !this.after.isEndgame()) this.add("captures_to_center");
+		}
+		promotions() {
+			const { promotion, piece, to } = this.move;
+			if (promotion) {
+				this.add(promotion === "q" ? "promotion" : "underpromotion", this.piece);
+				return;
+			}
+			if (piece !== "p" || relativeRank(to, this.me) !== 7 || !this.isSafe) return;
+			const ahead = squareAt(fileOf(to), this.me === "w" ? 8 : 1);
+			if (!this.after.get(ahead) && this.after.attackers(ahead, this.foe).length === 0) this.add("promotion_threat", this.piece);
+		}
+		realTargets() {
+			const attacked = this.after.attacks(this.move.to);
+			return this.foePieces().filter((target) => target.type !== "p" && attacked.includes(target.square) && (target.type === "k" || VALUE[target.type] > VALUE[this.piece.type] || this.after.attackers(target.square, this.foe).length === 0));
+		}
+		doubleAttacks() {
+			if (!this.isSafe) return;
+			const targets = this.realTargets().sort((a, b) => VALUE[b.type] - VALUE[a.type]);
+			if (targets.length < 2) return;
+			const royal = this.piece.type === "n" && targets[0].type === "k" && targets.some((t) => t.type === "q");
+			this.add(royal ? "royal_fork" : FORK_CODE[this.piece.type], this.piece, targets);
+		}
+		lineTactics() {
+			const key = (line) => `${line.front.square}${line.behind.square}`;
+			const old = new Set(this.before.lines(this.me).map(key));
+			for (const line of this.after.lines(this.me)) {
+				if (old.has(key(line)) || this.after.exchange(line.slider.square, this.foe) > 0) continue;
+				const { slider, front, behind } = line;
+				const targets = [front, behind];
+				const attacker = VALUE[slider.type];
+				if (front.type === "p") continue;
+				if (behind.type === "k") this.add("pin_absolute", slider, targets);
+				else if (VALUE[front.type] > VALUE[behind.type] && behind.type !== "p" && (front.type === "k" || VALUE[front.type] > attacker) && (VALUE[behind.type] > attacker || this.after.attackers(behind.square, this.foe).length === 0)) this.add("skewer", slider, targets);
+				else if (behind.type === "q" && VALUE[front.type] < 9 && attacker < 9) this.add("pin_to_queen", slider, targets);
+				else if (behind.type === "r" && slider.type === "b" && VALUE[front.type] === 3) this.add("pin_to_rook", slider, targets);
+			}
+			for (const slider of this.after.pieces(this.me)) {
+				if (slider.square === this.move.to || !this.before.get(slider.square)) continue;
+				const seen = this.before.attacks(slider.square);
+				const target = this.after.attacks(slider.square).filter((square) => !seen.includes(square)).map((square) => this.foePieces().find((p) => p.square === square)).find((p) => p && p.type !== "k" && p.type !== "p" && this.after.exchange(p.square, this.me) > 0);
+				if (target && !this.move.isKingsideCastle() && !this.move.isQueensideCastle()) this.add("discovered_attack", slider, [target]);
+			}
+		}
+		threats() {
+			const attacked = this.after.attacks(this.move.to);
+			const wasAttacked = this.before.attacks(this.move.from);
+			const isFork = this.found.some((m) => m.code.startsWith("fork") || m.code === "royal_fork");
+			if (this.isSafe && !isFork) {
+				const fresh = this.realTargets().filter((t) => t.type !== "k" && !wasAttacked.includes(t.square));
+				const queen = fresh.find((t) => t.type === "q");
+				const rook = fresh.find((t) => t.type === "r");
+				const loose = fresh.find((t) => VALUE[t.type] === 3);
+				if (queen && this.piece.type !== "q") this.add("attacks_queen", this.piece, [queen]);
+				else if (rook) this.add("attacks_rook", this.piece, [rook]);
+				else if (loose) this.add("attacks_loose_piece", this.piece, [loose]);
+			}
+			const pinned = this.after.pinned(this.foe).map((line) => line.front).find((p) => p.type !== "p" && attacked.includes(p.square) && !wasAttacked.includes(p.square) && this.after.pinned(this.foe).some((l) => l.front.square === p.square && l.slider.square !== this.move.to));
+			if (pinned) this.add("attacks_pinned_piece", this.piece, [pinned]);
+			if (!this.givesCheck) {
+				this.trapped();
+				if (hasMateInOne(passMove(this.move.after)) && !hasMateInOne(new Chess(this.move.before))) this.add("mate_threat", this.piece);
+				this.counterThreat();
+			}
+		}
+		trapped() {
+			for (const target of this.foePieces("n", "b", "r", "q")) {
+				if (this.after.exchange(target.square, this.me) < 2) continue;
+				const wasInDanger = this.before.get(target.square) && this.before.exchange(target.square, this.me) >= 2;
+				if (!this.chessAfter.moves({
+					square: target.square,
+					verbose: true
+				}).some((move) => {
+					const board = Board.fromFen(move.after);
+					const gained = move.captured ? VALUE[move.captured] : 0;
+					return board.exchange(move.to, this.me) - gained <= 0;
+				}) && !wasInDanger && this.isTakenInLine(target)) {
+					this.add(target.type === "q" ? "traps_queen" : "traps_piece", this.piece, [target]);
+					return;
+				}
+			}
+		}
+		isTakenInLine(target) {
+			const line = this.context.line ?? [];
+			if (line.length < 2) return true;
+			let square = target.square;
+			return line.some((uci, i) => {
+				const { from, to } = parseUci(uci);
+				if (i % 2 === 1) return to === square;
+				if (from === square) square = to;
+				return false;
+			});
+		}
+		counterThreat() {
+			const hanging = this.after.pieces(this.me).find((p) => p.type !== "p" && p.type !== "k" && p.square !== this.move.to && this.before.exchange(p.square, this.foe) >= 2 && this.after.exchange(p.square, this.foe) >= 2);
+			if (!hanging || !this.isSafe) return;
+			const answer = this.realTargets().find((t) => t.type !== "k" && VALUE[t.type] >= VALUE[hanging.type]);
+			if (answer) this.add("counter_threat", this.piece, [answer, hanging]);
+		}
+		combinations() {
+			const { captured, to } = this.move;
+			const [reply, answer] = this.context.line ?? [];
+			const foeTargets = this.foePieces("n", "b", "r", "q");
+			if (captured) {
+				const freed = foeTargets.find((p) => this.before.attackers(p.square, this.foe).length === 1 && has(this.before.attackers(p.square, this.foe), to) && this.before.exchange(p.square, this.me) === 0 && this.after.exchange(p.square, this.me) > 0);
+				if (freed) this.add("removes_defender", {
+					type: captured,
+					square: to
+				}, [freed]);
+			}
+			if (reply && answer && parseUci(reply).to === to) {
+				const taker = this.after.get(parseUci(reply).from);
+				const next = this.playLine([reply, answer]);
+				if (taker && next) {
+					const takerRef = {
+						type: taker.type,
+						square: parseUci(reply).from
+					};
+					const goal = parseUci(answer).to;
+					const prize = this.after.get(goal);
+					const guarded = this.after.attacks(takerRef.square).includes(goal);
+					const stillGuarded = this.after.move(takerRef.square, to).attacks(to).includes(goal);
+					if (!this.isSafe && guarded && !stillGuarded && (next.isCheckmate() || prize && prize.type !== "p")) this.add("deflection", takerRef);
+					else if (!this.isSafe && (taker.type === "k" || taker.type === "q") && goal !== to && next.isCheck()) this.add("decoy", takerRef);
+				}
+			}
+			const duties = new Map();
+			for (const p of foeTargets) {
+				const guards = this.after.attackers(p.square, this.foe);
+				if (guards.length === 1 && this.after.attackers(p.square, this.me).length > 0) duties.set(guards[0].square, [...duties.get(guards[0].square) ?? [], p]);
+			}
+			for (const [square, wards] of duties) {
+				if (wards.length < 2) continue;
+				if (!wards.every((w) => this.before.attackers(w.square, this.me).length > 0)) this.add("overload", {
+					type: this.after.get(square).type,
+					square
+				}, wards);
+			}
+			if (!captured) {
+				const cut = foeTargets.find((p) => this.before.exchange(p.square, this.me) === 0 && this.after.exchange(p.square, this.me) > 0 && this.before.attackers(p.square, this.foe).some((guard) => !has(this.after.attackers(p.square, this.foe), guard.square) && this.before.attacks(guard.square).includes(to)));
+				if (cut) this.add("interference", this.piece, [cut]);
+			}
+			const { previous } = this.context;
+			if (previous?.captured && to !== previous.to && this.before.exchange(previous.to, this.me) > 0) {
+				if (this.givesCheck || this.found.some((m) => ["mate_threat", "attacks_queen"].includes(m.code))) this.add("zwischenzug", this.piece);
+			}
+			this.sacrifices();
+		}
+		sacrifices() {
+			const gained = this.after.material(this.me) - this.before.material(this.me);
+			const replies = this.chessAfter.moves({ verbose: true }).filter((reply) => reply.captured);
+			let worst = null;
+			for (const reply of replies) {
+				const value = this.after.exchange(reply.to, this.foe);
+				if (!worst || value > worst.loss) worst = {
+					loss: value,
+					piece: {
+						type: reply.captured,
+						square: reply.to
+					}
+				};
+			}
+			if (!worst) return;
+			const net = worst.loss - gained;
+			if (worst.piece.type === "p") {
+				const isNew = worst.piece.square === this.move.to;
+				if (this.inOpening && isNew && net === 1 && !this.move.captured) this.add("gambit", worst.piece);
+				return;
+			}
+			if (net < 1) return;
+			const [reply, answer] = this.context.line ?? [];
+			const next = reply && answer ? this.playLine([reply, answer]) : null;
+			if (!next) return;
+			if (this.chessAfter.get(parseUci(reply).to)) {
+				if (Board.fromFen(next.fen()).material(this.me) - this.before.material(this.me) > -1 && !next.isCheckmate()) return;
+			}
+			const old = this.before.get(worst.piece.square);
+			if (worst.piece.square !== this.move.to && old?.color === this.me && this.before.exchange(worst.piece.square, this.foe) >= worst.loss) return;
+			if (worst.piece.type === "q") this.add("sacrifice_queen", worst.piece);
+			else if (worst.piece.type === "r") this.add(net <= 2 ? "sacrifice_exchange" : "sacrifice_rook", worst.piece);
+			else this.add("sacrifice_piece", worst.piece);
+		}
+		playLine(moves) {
+			const chess = new Chess(this.move.after);
+			try {
+				for (const uci of moves) chess.move(parseUci(uci));
+				return chess;
+			} catch {
+				return null;
+			}
+		}
+		defence() {
+			const { from, to, piece, captured } = this.move;
+			if (this.before.inCheck(this.me)) {
+				const checkers = this.before.attackers(this.before.king(this.me), this.foe);
+				if (has(checkers, to)) this.add("captures_checker", checkers[0]);
+				else if (piece === "k") this.add("escapes_check");
+				else this.add("blocks_check", this.piece);
+				return;
+			}
+			const inDanger = (board, square) => board.exchange(square, this.foe) >= 2;
+			if (piece !== "p" && piece !== "k" && inDanger(this.before, from) && this.isSafe && !captured) this.add("saves_piece", this.piece);
+			for (const own of this.after.pieces(this.me)) {
+				if (own.square === to || own.type === "k" || own.type === "p") continue;
+				if (!inDanger(this.before, own.square) || inDanger(this.after, own.square)) continue;
+				const oldAttackers = this.before.attackers(own.square, this.foe);
+				const newAttackers = this.after.attackers(own.square, this.foe);
+				if (captured && has(oldAttackers, to)) this.add("removes_attacker", {
+					type: captured,
+					square: to
+				}, [own]);
+				else if (newAttackers.length < oldAttackers.length) this.add("blocks_attack", this.piece, [own]);
+				else if (this.after.attacks(to).includes(own.square)) this.add("defends_piece", this.piece, [own]);
+				break;
+			}
+			if (hasMateInOne(passMove(this.move.before)) && !hasMateInOne(this.chessAfter)) this.add("parries_mate", this.piece);
+			const wasPinned = this.before.pinned(this.me).filter((l) => l.front.type !== "p");
+			const stillPinned = this.after.pinned(this.me);
+			const freed = wasPinned.find((l) => l.front.square !== from && !stillPinned.some((s) => s.front.square === l.front.square));
+			if (freed) this.add("unpins", freed.front);
+			if (piece === "p" && relativeRank(to, this.me) === 3) {
+				const king = this.before.king(this.me);
+				const flights = (board) => board.attacks(king).filter((square) => relativeRank(square, this.me) === 2 && !board.get(square) && board.attackers(square, this.foe).length === 0).length;
+				if (relativeRank(king, this.me) === 1 && fileOf(king) !== 3 && fileOf(king) !== 4 && flights(this.before) === 0 && flights(this.after) > 0) this.add("luft");
+			}
+		}
+		king() {
+			const { from, to, piece, captured } = this.move;
+			if (this.move.isKingsideCastle()) this.add("castle_short");
+			if (this.move.isQueensideCastle()) this.add("castle_long");
+			const endgame = this.after.isEndgame();
+			const rights = (fen) => {
+				return [...fen.split(" ")[2]].filter((c) => c !== "-" && c === c.toUpperCase() === (this.me === "w")).length;
+			};
+			const castled = this.move.isKingsideCastle() || this.move.isQueensideCastle();
+			if (!castled && !endgame && rights(this.move.before) > 0 && rights(this.move.after) === 0) this.add("loses_castling");
+			if (piece === "k" && !castled) {
+				if (!endgame && relativeRank(from, this.me) === 1 && relativeRank(to, this.me) > 1) this.add("king_exposed");
+				if (endgame) {
+					const fromCenter = (square) => Math.max(Math.abs(fileOf(square) - 3.5), Math.abs(rankOf(square) - 4.5));
+					if (fromCenter(to) < fromCenter(from)) this.add("king_activity");
+					const foeKing = this.after.king(this.foe);
+					const onlyPawns = [...this.after.pieces("w"), ...this.after.pieces("b")].every((p) => p.type === "k" || p.type === "p");
+					const df = Math.abs(fileOf(to) - fileOf(foeKing));
+					const dr = Math.abs(rankOf(to) - rankOf(foeKing));
+					if (onlyPawns && (df === 0 && dr === 2 || df === 2 && dr === 0)) this.add("opposition");
+					const passer = this.after.pieces(this.me, "p").find((p) => this.after.isPassed(p.square, this.me) && distance(p.square, to) === 1 && distance(p.square, from) > 1);
+					if (passer) this.add("king_escorts_passer", passer);
+				}
+			}
+			const ownKing = this.after.king(this.me);
+			const foeKing = this.after.king(this.foe);
+			const shield = (king, color, square) => relativeRank(king, color) <= 2 && Math.abs(fileOf(king) - 3.5) > 1 && Math.abs(fileOf(square) - fileOf(king)) <= 1;
+			const queensOn = this.after.pieces(this.foe, "q").length > 0;
+			if (piece === "p" && queensOn && relativeRank(from, this.me) === 2 && shield(ownKing, this.me, from) && !captured && !this.found.some((m) => m.code === "luft")) this.add("weakens_king", this.piece);
+			if (piece === "p" && !captured && relativeRank(to, this.me) >= 4 && shield(foeKing, this.foe, to) && Math.abs(fileOf(ownKing) - fileOf(to)) >= 3 && !endgame) this.add("pawn_storm", this.piece);
+			if (captured === "p" && !endgame && relativeRank(to, this.foe) <= 3 && shield(foeKing, this.foe, to)) this.add("breaks_king_shield", {
+				type: "p",
+				square: to
+			});
+			if (piece !== "p" && piece !== "k" && !endgame && !this.givesCheck) {
+				const zone = [foeKing, ...this.after.attacks(foeKing)];
+				const hits = (board, square) => board.attacks(square).some((s) => zone.includes(s));
+				const helpers = this.after.pieces(this.me).filter((p) => p.type !== "p" && p.type !== "k" && p.square !== to && hits(this.after, p.square));
+				if (this.isSafe && hits(this.after, to) && !hits(this.before, from) && helpers.length >= 1) this.add("attacks_king_zone", this.piece, helpers.slice(0, 1));
+			}
+			if (piece === "r" && endgame && !this.givesCheck) {
+				const between = (board, rook) => {
+					const k = board.king(this.foe);
+					return Math.abs(rankOf(rook) - rankOf(k)) === 1 || Math.abs(fileOf(rook) - fileOf(k)) === 1;
+				};
+				if (this.isSafe && between(this.after, to) && !between(this.before, from)) this.add("cuts_off_king", this.piece);
+			}
+		}
+		development() {
+			const { from, to, piece, captured } = this.move;
+			if (this.inOpening) {
+				const home = HOME_MINORS[this.me];
+				const undeveloped = Object.entries(home).filter(([square, type]) => {
+					const p = this.after.get(square);
+					return p?.color === this.me && p.type === type;
+				}).length;
+				if (home[from] === piece) {
+					if (piece === "n") this.add("develops_knight", this.piece);
+					else if ([
+						"b2",
+						"g2",
+						"b7",
+						"g7"
+					].includes(to)) this.add("fianchetto", this.piece);
+					else this.add("develops_bishop", this.piece);
+				} else if (!captured && !this.givesCheck && undeveloped >= 3) {
+					if (piece === "q") this.add("early_queen", this.piece);
+					else if ((piece === "n" || piece === "b") && this.before.exchange(from, this.foe) === 0) this.add("moves_twice", this.piece);
+				}
+				if (piece === "p" && CENTER.includes(to) && relativeRank(to, this.me) === 4) this.add("center_pawn", this.piece);
+			}
+			if (piece === "p" && !captured) {
+				const target = this.after.attacks(to).find((square) => CENTER.includes(square) && this.after.get(square)?.color === this.foe && this.after.get(square)?.type === "p");
+				if (target && !CENTER.includes(to)) this.add("undermines_center", this.piece, [{
+					type: "p",
+					square: target
+				}]);
+				const opened = this.after.pieces(this.me, "b").find((bishop) => {
+					return this.after.attacks(bishop.square).length - this.before.attacks(bishop.square).length >= 3 && this.before.attacks(bishop.square).includes(from);
+				});
+				if (opened) this.add("opens_bishop", opened);
+				if (relativeRank(to, this.me) === 3 && (fileOf(to) === 0 || fileOf(to) === 7)) {
+					const guarded = this.after.attacks(to)[0];
+					const visitor = this.foePieces("b", "n").find((p) => this.after.attacks(p.square).includes(guarded));
+					if (visitor) this.add("prevents_pin", this.piece, [visitor]);
+				}
+			}
+			const rooks = (board) => {
+				const back = board.pieces(this.me, "r").filter((p) => relativeRank(p.square, this.me) === 1);
+				return back.length === 2 && board.isClear(back[0].square, back[1].square);
+			};
+			if (piece !== "r" && !this.after.isEndgame() && rooks(this.after) && !rooks(this.before)) this.add("connects_rooks");
+			if (piece !== "p" && piece !== "k" && !captured && !this.givesCheck && relativeRank(from, this.me) >= 4 && relativeRank(to, this.me) <= relativeRank(from, this.me) - 2) this.add("retreat", this.piece);
+		}
+		activity() {
+			const { from, to, piece } = this.move;
+			const file = fileOf(to);
+			const movedFile = fileOf(from) !== file || relativeRank(from, this.me) !== relativeRank(to, this.me);
+			if (piece === "r" || this.move.isQueensideCastle() || this.move.isKingsideCastle()) {
+				const rook = piece === "r" ? to : squareAt(this.move.isKingsideCastle() ? 5 : 3, rankOf(to));
+				const rookFile = fileOf(rook);
+				const own = this.after.pawnFiles(this.me).includes(rookFile);
+				const foe = this.after.pawnFiles(this.foe).includes(rookFile);
+				const ref = {
+					type: "r",
+					square: rook
+				};
+				if (!(piece === "r" && fileOf(from) === rookFile) && !own) this.add(foe ? "semi_open_file" : "open_file", ref);
+				if (piece === "r" && relativeRank(to, this.me) === 7 && relativeRank(from, this.me) !== 7 && this.isSafe) {
+					if (relativeRank(this.after.king(this.foe), this.foe) === 1 || this.foePieces("p").some((p) => relativeRank(p.square, this.foe) === 2)) this.add("seventh_rank", ref);
+				}
+				if (piece === "r") {
+					const partner = this.after.pieces(this.me, "r").find((r) => r.square !== to && this.after.attacks(to).includes(r.square));
+					const wasLinked = partner && this.before.attacks(from).includes(partner.square) && relativeRank(from, this.me) !== 1;
+					if (partner && !wasLinked && (fileOf(partner.square) === file || relativeRank(to, this.me) === 7)) this.add("doubles_rooks", ref);
+					const passer = this.after.pieces(this.me, "p").find((p) => fileOf(p.square) === file && this.after.isPassed(p.square, this.me) && relativeRank(p.square, this.me) > relativeRank(to, this.me) && this.after.isClear(to, p.square));
+					if (passer && fileOf(from) !== file) this.add("rook_behind_passer", ref, [passer]);
+				}
+			}
+			if ((piece === "q" || piece === "b" || piece === "r") && movedFile) {
+				const diagonalMate = this.after.pieces(this.me, piece === "b" ? "q" : "b").find((p) => this.onDiagonal(to, p.square) && this.after.isClear(to, p.square));
+				if (piece !== "r" && diagonalMate && !(this.onDiagonal(from, diagonalMate.square) && this.before.isClear(from, diagonalMate.square)) && this.pointsAt(to, diagonalMate.square)) this.add("battery_diagonal", this.piece, [diagonalMate]);
+				const fileMate = this.after.pieces(this.me, piece === "r" ? "q" : "r").find((p) => fileOf(p.square) === file && this.after.isClear(to, p.square));
+				if (piece !== "b" && fileMate && fileOf(from) !== file && !this.after.pawnFiles(this.me).includes(file)) this.add("battery_file", this.piece, [fileMate]);
+			}
+			if (piece === "n") {
+				const rank = relativeRank(to, this.me);
+				const guarded = this.after.attackers(to, this.me).some((p) => p.type === "p");
+				const canBeChased = this.foePieces("p").some((p) => Math.abs(fileOf(p.square) - file) === 1 && relativeRank(p.square, this.me) > rank);
+				if (rank >= 4 && rank <= 6 && guarded && !canBeChased && file > 0 && file < 7) this.add("knight_outpost", this.piece);
+				else if (CENTER.includes(to) && this.isSafe) this.add("knight_center", this.piece);
+				else if ((file === 0 || file === 7) && !this.move.captured && this.realTargets().length === 0) this.add("knight_rim", this.piece);
+			}
+			if (piece === "b" && !this.inOpening) {
+				const diagonal = LONG_DIAGONALS.find((d) => d.includes(to) && !d.includes(from));
+				if (diagonal && this.after.attacks(to).filter((square) => diagonal.includes(square)).length >= 5) this.add("long_diagonal", this.piece);
+			}
+		}
+		onDiagonal(a, b) {
+			return Math.abs(fileOf(a) - fileOf(b)) === Math.abs(rankOf(a) - rankOf(b));
+		}
+		pointsAt(a, b) {
+			const front = relativeRank(a, this.me) > relativeRank(b, this.me) ? a : b;
+			const back = front === a ? b : a;
+			return this.after.attacks(front).some((square) => relativeRank(square, this.me) >= 6 && this.onDiagonal(square, back) && !this.after.attacks(back).includes(square) && Math.sign(fileOf(square) - fileOf(front)) === Math.sign(fileOf(front) - fileOf(back)));
+		}
+		pawns() {
+			const { from, to, piece, captured } = this.move;
+			const passers = this.after.pieces(this.me, "p").filter((p) => this.after.isPassed(p.square, this.me));
+			const oldPassers = this.before.pieces(this.me, "p").filter((p) => this.before.isPassed(p.square, this.me));
+			if (piece === "p" && !this.move.promotion) {
+				const passed = this.after.isPassed(to, this.me);
+				const wasPassed = this.before.isPassed(from, this.me);
+				if (passed && wasPassed && relativeRank(to, this.me) >= 5) this.add("pushes_passer", this.piece);
+				if (passed && this.after.attackers(to, this.me).some((p) => p.type === "p") && relativeRank(to, this.me) >= 4) this.add("protected_passer", this.piece);
+				const neighbour = passers.find((p) => p.square !== to && Math.abs(fileOf(p.square) - fileOf(to)) === 1 && Math.abs(rankOf(p.square) - rankOf(to)) <= 1);
+				if (passed && neighbour) this.add("connected_passers", this.piece, [neighbour]);
+			}
+			const created = passers.find((p) => relativeRank(p.square, this.me) >= 4 && !oldPassers.some((o) => o.square === (p.square === to ? from : p.square)));
+			if (created) this.add("creates_passer", created);
+			if (piece !== "p") {
+				const blocked = this.foePieces("p").find((p) => squareAt(fileOf(p.square), rankOf(p.square) + (this.foe === "w" ? 1 : -1)) === to && relativeRank(p.square, this.foe) >= 4 && this.after.isPassed(p.square, this.foe));
+				if (blocked) this.add("blockades_passer", this.piece, [blocked]);
+			}
+			const doubled = (board, color) => {
+				const files = board.pawnFiles(color);
+				return files.length - new Set(files).size;
+			};
+			const isolated = (board, color) => {
+				const files = board.pawnFiles(color);
+				return board.pieces(color, "p").filter((p) => !files.some((f) => Math.abs(f - fileOf(p.square)) === 1));
+			};
+			if (piece === "p" && captured) {
+				if (doubled(this.after, this.me) > doubled(this.before, this.me)) this.add("doubles_own_pawns", this.piece);
+				const lonely = isolated(this.after, this.me);
+				const known = isolated(this.before, this.me);
+				const fresh = lonely.find((p) => !has(known, p.square) && !(p.square === to && has(known, from)));
+				if (fresh) this.add("isolates_own_pawn", fresh);
+			}
+			if (captured === "p") {
+				const known = isolated(this.before, this.foe);
+				const fresh = isolated(this.after, this.foe).find((p) => !has(known, p.square));
+				if (fresh) this.add("isolates_enemy_pawn", fresh);
+			}
+			const [reply] = this.context.line ?? [];
+			if (captured && reply && parseUci(reply).to === to && this.after.get(parseUci(reply).from)?.type === "p") {
+				if (doubled(this.after.move(parseUci(reply).from, to), this.foe) > doubled(this.after, this.foe)) this.add("doubles_enemy_pawns", {
+					type: "p",
+					square: to
+				});
+			}
+			if (piece === "p" && !captured) {
+				const contact = this.after.attacks(to).filter((square) => this.after.get(square)?.color === this.foe && this.after.get(square)?.type === "p");
+				const alreadyNamed = this.found.some((m) => m.code === "undermines_center");
+				if (contact.length > 0 && !alreadyNamed && relativeRank(to, this.me) >= 4) this.add("pawn_break", this.piece, [{
+					type: "p",
+					square: contact[0]
+				}]);
+				else if (contact.length === 0 && relativeRank(to, this.me) === 5 && this.isSafe && !this.after.isEndgame()) this.add("gains_space", this.piece);
+			}
+		}
+		blunders() {
+			if (this.found.some((m) => m.code.startsWith("sacrifice"))) return;
+			const gained = this.move.captured ? VALUE[this.move.captured] : 0;
+			const loss = this.after.exchange(this.move.to, this.foe);
+			if (this.piece.type !== "p" && loss - gained >= 2) {
+				this.add("hangs_moved_piece", this.piece);
+				return;
+			}
+			const legal = new Set(this.chessAfter.moves({ verbose: true }).map((reply) => reply.to));
+			const worst = this.after.pieces(this.me).filter((p) => p.square !== this.move.to && p.type !== "p" && p.type !== "k" && legal.has(p.square)).map((p) => ({
+				p,
+				loss: this.after.exchange(p.square, this.foe)
+			})).filter((v) => v.loss - gained >= 2).sort((a, b) => b.loss - a.loss)[0];
+			if (!worst) return;
+			const wasHanging = this.before.exchange(worst.p.square, this.foe) >= 2;
+			this.add(wasHanging ? "leaves_hanging" : "undefends_piece", worst.p);
+		}
+	};
+	function detectMotifs(fen, uci, context = {}) {
+		return new Detector(new Chess(fen).move(parseUci(uci)), context).run();
+	}
+	var PIECES = {
+		k: {
+			nom: "король",
+			gen: "короля",
+			acc: "короля",
+			ins: "королём",
+			feminine: false
+		},
+		q: {
+			nom: "ферзь",
+			gen: "ферзя",
+			acc: "ферзя",
+			ins: "ферзём",
+			feminine: false
+		},
+		r: {
+			nom: "ладья",
+			gen: "ладьи",
+			acc: "ладью",
+			ins: "ладьёй",
+			feminine: true
+		},
+		b: {
+			nom: "слон",
+			gen: "слона",
+			acc: "слона",
+			ins: "слоном",
+			feminine: false
+		},
+		n: {
+			nom: "конь",
+			gen: "коня",
+			acc: "коня",
+			ins: "конём",
+			feminine: false
+		},
+		p: {
+			nom: "пешка",
+			gen: "пешки",
+			acc: "пешку",
+			ins: "пешкой",
+			feminine: true
+		}
+	};
+	var pieceName = (type, form) => PIECES[type][form];
+	var isFeminine = (type) => PIECES[type].feminine;
+	var pieceAt = (piece, form) => `${PIECES[piece.type][form]} ${piece.square}`;
+	function joinAnd(items) {
+		if (items.length < 2) return items[0] ?? "";
+		return `${items.slice(0, -1).join(", ")} и ${items.at(-1)}`;
+	}
+	function plural(count, one, few, many) {
+		const tens = Math.abs(count) % 100;
+		const units = tens % 10;
+		if (tens > 10 && tens < 20) return many;
+		if (units === 1) return one;
+		return units >= 2 && units <= 4 ? few : many;
+	}
+	var LETTERS = {
+		a: "а",
+		b: "бэ",
+		c: "цэ",
+		d: "дэ",
+		e: "е",
+		f: "эф",
+		g: "жэ",
+		h: "аш"
+	};
+	var spokenSquare = (square) => `${LETTERS[square[0]]} ${square[1]}`;
+	var SAN = /(?<![\p{L}\d])(?:(O-O-O|O-O)|([KQRBN])?([a-h])?([1-8])?(x)?([a-h][1-8])(?:=([QRBN]))?)([+#])?(?![\p{L}\d])/gu;
+	function toSpeech(text) {
+		return text.replace(/\s*\([+−]?(?:М?\d+(?:,\d+)?|[01]-[01])\)/g, "").replace(/(?<!\p{L})\d+(?:\.|…)\s*(?=[KQRBNOa-h])/gu, "").replace(SAN, (_all, castle, piece, file, rank, takes, square, promotion, mark) => {
+			const ending = mark === "#" ? ", мат" : mark === "+" ? ", шах" : "";
+			if (castle) return (castle === "O-O" ? "короткая рокировка" : "длинная рокировка") + ending;
+			return [
+				piece && PIECES[piece.toLowerCase()].nom,
+				file && LETTERS[file],
+				rank,
+				takes && "бьёт",
+				spokenSquare(square),
+				promotion && PIECES[promotion.toLowerCase()].nom
+			].filter(Boolean).join(" ") + ending;
+		}).replace(/«([a-h])»/g, (_all, file) => LETTERS[file]).replace(/\*/g, "").replace(/\s+/g, " ").trim();
+	}
+	var main = (m) => m.piece;
+	var target = (m, i = 0) => m.targets[i];
+	var underFire = (m) => joinAnd(m.targets.map((t) => pieceAt(t, "nom")));
+	var line = (m) => `«${main(m).square[0]}»`;
+	var PHRASES = {
+		checkmate: {
+			kind: "tactic",
+			weight: 200,
+			say: "ставит мат"
+		},
+		back_rank_mate: {
+			kind: "tactic",
+			weight: 200,
+			say: "ставит мат по последней горизонтали: король заперт своими пешками"
+		},
+		smothered_mate: {
+			kind: "tactic",
+			weight: 200,
+			say: "ставит спёртый мат конём: король заперт своими фигурами"
+		},
+		supported_queen_mate: {
+			kind: "tactic",
+			weight: 200,
+			say: "ставит мат ферзём вплотную к королю"
+		},
+		pawn_mate: {
+			kind: "tactic",
+			weight: 200,
+			say: "ставит мат пешкой"
+		},
+		stalemate: {
+			kind: "minus",
+			weight: 200,
+			say: "приводит к ничейному пату"
+		},
+		dead_draw: {
+			kind: "position",
+			weight: 150,
+			say: "оставляет на доске ничейный материал"
+		},
+		repetition: {
+			kind: "position",
+			weight: 150,
+			say: "делает ничью третьим повторением позиции"
+		},
+		double_check: {
+			kind: "attack",
+			weight: 88,
+			group: "check",
+			say: "даёт двойной шах"
+		},
+		discovered_check: {
+			kind: "attack",
+			weight: 82,
+			group: "check",
+			say: (m) => `открывает шах со стороны ${pieceAt(main(m), "gen")}`
+		},
+		check: {
+			kind: "attack",
+			weight: 40,
+			group: "check",
+			say: "даёт шах"
+		},
+		wins_free_piece: {
+			kind: "tactic",
+			weight: 86,
+			group: "capture",
+			say: (m) => `забирает ${pieceAt(main(m), "acc")}`
+		},
+		wins_free_pawn: {
+			kind: "tactic",
+			weight: 60,
+			group: "capture",
+			say: (m) => `забирает пешку ${main(m).square}`
+		},
+		wins_exchange: {
+			kind: "tactic",
+			weight: 80,
+			group: "capture",
+			say: "выигрывает качество"
+		},
+		wins_material: {
+			kind: "tactic",
+			weight: 78,
+			group: "capture",
+			say: (m) => `выгодно забирает ${pieceAt(main(m), "acc")}`
+		},
+		trade_queens: {
+			kind: "position",
+			weight: 48,
+			group: "capture",
+			say: "разменивает ферзей"
+		},
+		trade_rooks: {
+			kind: "position",
+			weight: 38,
+			group: "capture",
+			say: "разменивает ладьи"
+		},
+		trade_minors: {
+			kind: "position",
+			weight: 34,
+			group: "capture",
+			say: "разменивает лёгкие фигуры"
+		},
+		recapture: {
+			kind: "position",
+			weight: 32,
+			group: "capture",
+			say: (m) => `бьёт в ответ на ${main(m).square}`
+		},
+		gives_bishop_pair: {
+			kind: "minus",
+			weight: 30,
+			say: "отдаёт преимущество двух слонов"
+		},
+		breaks_bishop_pair: {
+			kind: "position",
+			weight: 36,
+			say: "лишает соперника преимущества двух слонов"
+		},
+		en_passant: {
+			kind: "position",
+			weight: 42,
+			say: "берёт пешку на проходе"
+		},
+		captures_to_center: {
+			kind: "position",
+			weight: 26,
+			say: "бьёт пешкой в сторону центра"
+		},
+		simplifies_ahead: {
+			kind: "position",
+			weight: 52,
+			say: "упрощает игру с лишним материалом"
+		},
+		opposite_bishops: {
+			kind: "position",
+			weight: 44,
+			say: "оставляет на доске разноцветных слонов"
+		},
+		promotion: {
+			kind: "tactic",
+			weight: 90,
+			group: "pawn",
+			say: "проводит пешку в ферзи"
+		},
+		underpromotion: {
+			kind: "tactic",
+			weight: 90,
+			group: "pawn",
+			say: (m) => `превращает пешку в ${pieceName(main(m).type, "acc")}`
+		},
+		promotion_threat: {
+			kind: "attack",
+			weight: 76,
+			group: "pawn",
+			say: "грозит провести пешку в ферзи"
+		},
+		fork_knight: {
+			kind: "tactic",
+			weight: 85,
+			group: "double",
+			say: (m) => `ставит вилку конём: под ударом ${underFire(m)}`
+		},
+		fork_bishop: {
+			kind: "tactic",
+			weight: 83,
+			group: "double",
+			say: (m) => `наносит двойной удар слоном: под ударом ${underFire(m)}`
+		},
+		fork_rook: {
+			kind: "tactic",
+			weight: 82,
+			group: "double",
+			say: (m) => `наносит двойной удар ладьёй: под ударом ${underFire(m)}`
+		},
+		fork_queen: {
+			kind: "tactic",
+			weight: 82,
+			group: "double",
+			say: (m) => `наносит двойной удар ферзём: под ударом ${underFire(m)}`
+		},
+		fork_pawn: {
+			kind: "tactic",
+			weight: 84,
+			group: "double",
+			say: (m) => `ставит вилку пешкой: под ударом ${underFire(m)}`
+		},
+		fork_king: {
+			kind: "tactic",
+			weight: 72,
+			group: "double",
+			say: (m) => `нападает королём сразу на две цели: под ударом ${underFire(m)}`
+		},
+		royal_fork: {
+			kind: "tactic",
+			weight: 95,
+			group: "double",
+			say: "ставит вилку королю и ферзю"
+		},
+		pin_absolute: {
+			kind: "tactic",
+			weight: 68,
+			group: "line",
+			say: (m) => `связывает ${pieceAt(target(m), "acc")} с королём`
+		},
+		pin_to_queen: {
+			kind: "tactic",
+			weight: 62,
+			group: "line",
+			say: (m) => `связывает ${pieceAt(target(m), "acc")} с ферзём`
+		},
+		pin_to_rook: {
+			kind: "tactic",
+			weight: 56,
+			group: "line",
+			say: (m) => `связывает ${pieceAt(target(m), "acc")} с ладьёй`
+		},
+		skewer: {
+			kind: "tactic",
+			weight: 84,
+			group: "line",
+			say: (m) => `наносит сквозной удар: под боем ${pieceAt(target(m), "nom")}, а за ${isFeminine(target(m).type) ? "ней" : "ним"} ${pieceAt(target(m, 1), "nom")}`
+		},
+		discovered_attack: {
+			kind: "tactic",
+			weight: 79,
+			say: (m) => `вскрывает нападение: ${pieceAt(main(m), "nom")} бьёт на ${pieceAt(target(m), "acc")}`
+		},
+		attacks_queen: {
+			kind: "attack",
+			weight: 58,
+			group: "threat",
+			say: (m) => `нападает на ${pieceAt(target(m), "acc")}`
+		},
+		attacks_rook: {
+			kind: "attack",
+			weight: 54,
+			group: "threat",
+			say: (m) => `нападает на ${pieceAt(target(m), "acc")}`
+		},
+		attacks_loose_piece: {
+			kind: "attack",
+			weight: 50,
+			group: "threat",
+			say: (m) => `нападает на ${pieceAt(target(m), "acc")}`
+		},
+		attacks_pinned_piece: {
+			kind: "attack",
+			weight: 57,
+			group: "threat",
+			say: (m) => `усиливает давление на ${isFeminine(target(m).type) ? "связанную" : "связанного"} ${pieceAt(target(m), "acc")}`
+		},
+		traps_piece: {
+			kind: "tactic",
+			weight: 87,
+			group: "threat",
+			say: (m) => `ловит ${pieceAt(target(m), "acc")}`
+		},
+		traps_queen: {
+			kind: "tactic",
+			weight: 94,
+			group: "threat",
+			say: (m) => `ловит ${pieceAt(target(m), "acc")}`
+		},
+		mate_threat: {
+			kind: "attack",
+			weight: 80,
+			say: "грозит матом следующим ходом"
+		},
+		counter_threat: {
+			kind: "attack",
+			weight: 66,
+			group: "threat",
+			say: (m) => `создаёт встречное нападение на ${pieceAt(target(m), "acc")}`
+		},
+		removes_defender: {
+			kind: "tactic",
+			weight: 81,
+			say: (m) => `уничтожает защитника ${pieceAt(target(m), "gen")}`
+		},
+		deflection: {
+			kind: "tactic",
+			weight: 89,
+			group: "idea",
+			say: (m) => `отвлекает ${pieceAt(main(m), "acc")} от защиты`
+		},
+		decoy: {
+			kind: "tactic",
+			weight: 88,
+			group: "idea",
+			say: (m) => `завлекает ${pieceAt(main(m), "acc")} под следующий удар`
+		},
+		overload: {
+			kind: "tactic",
+			weight: 74,
+			group: "idea",
+			say: (m) => `перегружает ${pieceAt(main(m), "acc")}: ${isFeminine(main(m).type) ? "она одна" : "он один"} защищает ${joinAnd(m.targets.map((t) => pieceAt(t, "acc")))}`
+		},
+		interference: {
+			kind: "tactic",
+			weight: 82,
+			group: "idea",
+			say: (m) => `перекрывает защиту ${pieceAt(target(m), "gen")}`
+		},
+		zwischenzug: {
+			kind: "tactic",
+			weight: 77,
+			group: "idea",
+			say: "вставляет промежуточный ход вместо немедленного взятия"
+		},
+		sacrifice_queen: {
+			kind: "tactic",
+			weight: 99,
+			group: "sacrifice",
+			say: "жертвует ферзя"
+		},
+		sacrifice_rook: {
+			kind: "tactic",
+			weight: 96,
+			group: "sacrifice",
+			say: "жертвует ладью"
+		},
+		sacrifice_exchange: {
+			kind: "tactic",
+			weight: 93,
+			group: "sacrifice",
+			say: "жертвует качество"
+		},
+		sacrifice_piece: {
+			kind: "tactic",
+			weight: 94,
+			group: "sacrifice",
+			say: (m) => `жертвует ${pieceName(main(m).type, "acc")}`
+		},
+		gambit: {
+			kind: "attack",
+			weight: 55,
+			group: "sacrifice",
+			say: "предлагает пешку в духе гамбита"
+		},
+		escapes_check: {
+			kind: "defence",
+			weight: 30,
+			group: "check-answer",
+			say: "уводит короля из-под шаха"
+		},
+		blocks_check: {
+			kind: "defence",
+			weight: 31,
+			group: "check-answer",
+			say: (m) => `закрывает короля от шаха ${pieceName(main(m).type, "ins")}`
+		},
+		captures_checker: {
+			kind: "defence",
+			weight: 45,
+			group: "check-answer",
+			say: "снимает шах взятием"
+		},
+		saves_piece: {
+			kind: "defence",
+			weight: 53,
+			group: "save",
+			say: (m) => `уводит ${pieceName(main(m).type, "acc")} из-под удара`
+		},
+		defends_piece: {
+			kind: "defence",
+			weight: 52,
+			group: "save",
+			say: (m) => `защищает ${pieceAt(target(m), "acc")}`
+		},
+		removes_attacker: {
+			kind: "defence",
+			weight: 64,
+			group: "save",
+			say: (m) => `снимает нападение на ${pieceAt(target(m), "acc")}`
+		},
+		blocks_attack: {
+			kind: "defence",
+			weight: 51,
+			group: "save",
+			say: (m) => `перекрывает нападение на ${pieceAt(target(m), "acc")}`
+		},
+		parries_mate: {
+			kind: "defence",
+			weight: 83,
+			say: "отражает угрозу мата"
+		},
+		unpins: {
+			kind: "defence",
+			weight: 47,
+			say: (m) => `освобождает ${pieceAt(main(m), "acc")} от связки`
+		},
+		luft: {
+			kind: "defence",
+			weight: 35,
+			say: "делает форточку королю"
+		},
+		castle_short: {
+			kind: "defence",
+			weight: 56,
+			say: "прячет короля короткой рокировкой"
+		},
+		castle_long: {
+			kind: "defence",
+			weight: 56,
+			say: "прячет короля длинной рокировкой"
+		},
+		loses_castling: {
+			kind: "minus",
+			weight: 50,
+			say: "лишает короля рокировки"
+		},
+		king_exposed: {
+			kind: "minus",
+			weight: 62,
+			say: "слишком рано выводит короля из укрытия"
+		},
+		king_activity: {
+			kind: "position",
+			weight: 37,
+			say: "активизирует короля"
+		},
+		opposition: {
+			kind: "position",
+			weight: 59,
+			say: "занимает оппозицию"
+		},
+		king_escorts_passer: {
+			kind: "position",
+			weight: 49,
+			say: (m) => `подводит короля к проходной ${main(m).square}`
+		},
+		weakens_king: {
+			kind: "minus",
+			weight: 46,
+			say: "ослабляет пешечное прикрытие своего короля"
+		},
+		pawn_storm: {
+			kind: "attack",
+			weight: 46,
+			say: "ведёт пешку на короля соперника"
+		},
+		attacks_king_zone: {
+			kind: "attack",
+			weight: 53,
+			say: (m) => `подключает ${pieceName(main(m).type, "acc")} к атаке на короля`
+		},
+		breaks_king_shield: {
+			kind: "attack",
+			weight: 65,
+			say: "разрушает пешечное прикрытие короля"
+		},
+		cuts_off_king: {
+			kind: "position",
+			weight: 47,
+			say: "отрезает короля соперника ладьёй"
+		},
+		develops_knight: {
+			kind: "position",
+			weight: 33,
+			group: "develop",
+			say: "развивает коня"
+		},
+		develops_bishop: {
+			kind: "position",
+			weight: 33,
+			group: "develop",
+			say: "развивает слона"
+		},
+		fianchetto: {
+			kind: "position",
+			weight: 34,
+			group: "develop",
+			say: "выводит слона на большую диагональ"
+		},
+		early_queen: {
+			kind: "minus",
+			weight: 42,
+			say: "выводит ферзя раньше лёгких фигур"
+		},
+		moves_twice: {
+			kind: "minus",
+			weight: 33,
+			say: "тратит второй ход на ту же фигуру вместо развития новой"
+		},
+		center_pawn: {
+			kind: "position",
+			weight: 36,
+			group: "center",
+			say: "занимает центр пешкой"
+		},
+		undermines_center: {
+			kind: "position",
+			weight: 43,
+			group: "center",
+			say: (m) => `подрывает центральную пешку ${target(m).square}`
+		},
+		connects_rooks: {
+			kind: "position",
+			weight: 29,
+			say: "связывает ладьи"
+		},
+		opens_bishop: {
+			kind: "position",
+			weight: 27,
+			say: (m) => `открывает дорогу слону ${main(m).square}`
+		},
+		prevents_pin: {
+			kind: "defence",
+			weight: 28,
+			say: (m) => `не пускает фигуры соперника на ${pinSquare(main(m).square)}`
+		},
+		retreat: {
+			kind: "position",
+			weight: 18,
+			say: (m) => `отводит ${pieceName(main(m).type, "acc")} назад`
+		},
+		open_file: {
+			kind: "position",
+			weight: 45,
+			group: "file",
+			say: (m) => `ставит ладью на открытую линию ${line(m)}`
+		},
+		semi_open_file: {
+			kind: "position",
+			weight: 36,
+			group: "file",
+			say: (m) => `ставит ладью на полуоткрытую линию ${line(m)}`
+		},
+		seventh_rank: {
+			kind: "attack",
+			weight: 61,
+			group: "file",
+			say: (m) => `вторгается ладьёй на ${main(m).square[1] === "7" ? "седьмую" : "вторую"} горизонталь`
+		},
+		doubles_rooks: {
+			kind: "position",
+			weight: 48,
+			group: "file",
+			say: "сдваивает ладьи"
+		},
+		battery_diagonal: {
+			kind: "attack",
+			weight: 49,
+			say: "выстраивает ферзя и слона в батарею по диагонали"
+		},
+		battery_file: {
+			kind: "position",
+			weight: 46,
+			group: "file",
+			say: "выстраивает ферзя и ладью в батарею по вертикали"
+		},
+		rook_behind_passer: {
+			kind: "position",
+			weight: 50,
+			group: "file",
+			say: (m) => `ставит ладью позади проходной ${target(m).square}`
+		},
+		knight_outpost: {
+			kind: "position",
+			weight: 55,
+			group: "knight",
+			say: (m) => `занимает конём форпост ${main(m).square}`
+		},
+		knight_center: {
+			kind: "position",
+			weight: 37,
+			group: "knight",
+			say: (m) => `ставит коня в центр на ${main(m).square}`
+		},
+		knight_rim: {
+			kind: "minus",
+			weight: 26,
+			group: "knight",
+			say: "уводит коня на край доски"
+		},
+		long_diagonal: {
+			kind: "position",
+			weight: 38,
+			say: "ставит слона на большую диагональ"
+		},
+		creates_passer: {
+			kind: "position",
+			weight: 57,
+			group: "pawn",
+			say: (m) => `создаёт проходную пешку ${main(m).square}`
+		},
+		pushes_passer: {
+			kind: "position",
+			weight: 51,
+			group: "pawn",
+			say: "продвигает проходную пешку"
+		},
+		protected_passer: {
+			kind: "position",
+			weight: 58,
+			group: "pawn",
+			say: (m) => `получает защищённую проходную на ${main(m).square}`
+		},
+		connected_passers: {
+			kind: "position",
+			weight: 63,
+			group: "pawn",
+			say: "получает две связанные проходные"
+		},
+		blockades_passer: {
+			kind: "defence",
+			weight: 44,
+			say: (m) => `блокирует проходную ${target(m).square}`
+		},
+		doubles_enemy_pawns: {
+			kind: "position",
+			weight: 41,
+			group: "structure",
+			say: "сдваивает пешки соперника"
+		},
+		doubles_own_pawns: {
+			kind: "minus",
+			weight: 29,
+			group: "structure",
+			say: "сдваивает собственные пешки"
+		},
+		isolates_enemy_pawn: {
+			kind: "position",
+			weight: 39,
+			group: "structure",
+			say: (m) => `оставляет пешку ${main(m).square} соперника без соседок`
+		},
+		isolates_own_pawn: {
+			kind: "minus",
+			weight: 28,
+			group: "structure",
+			say: (m) => `изолирует свою пешку ${main(m).square}`
+		},
+		pawn_break: {
+			kind: "position",
+			weight: 40,
+			group: "center",
+			say: (m) => `вскрывает игру ударом по пешке ${target(m).square}`
+		},
+		gains_space: {
+			kind: "position",
+			weight: 31,
+			group: "center",
+			say: "захватывает пространство"
+		},
+		hangs_moved_piece: {
+			kind: "minus",
+			weight: 92,
+			group: "hang",
+			say: (m) => `ставит ${pieceAt(main(m), "acc")} под бой`
+		},
+		undefends_piece: {
+			kind: "minus",
+			weight: 91,
+			group: "hang",
+			say: (m) => `оставляет ${pieceAt(main(m), "acc")} под боем`
+		},
+		leaves_hanging: {
+			kind: "minus",
+			weight: 90,
+			group: "hang",
+			say: (m) => `не спасает ${pieceAt(main(m), "acc")} от взятия`
+		}
+	};
+	function pinSquare(pawn) {
+		return (fileOf(pawn) === 0 ? "b" : "g") + (pawn[1] === "3" ? "4" : "5");
+	}
+	var TONE_BONUS = {
+		friendly: {},
+		strict: {
+			position: 12,
+			defence: 6
+		},
+		tactical: {
+			attack: 18,
+			tactic: 10
+		}
+	};
+	function describeMotif(motif) {
+		const { say } = PHRASES[motif.code];
+		return typeof say === "string" ? say : say(motif);
+	}
+	function pickMotifs(motifs, tone, limit, kinds) {
+		const score = (m) => PHRASES[m.code].weight + (TONE_BONUS[tone][PHRASES[m.code].kind] ?? 0);
+		const groups = new Set();
+		return motifs.filter((m) => kinds ? kinds.includes(PHRASES[m.code].kind) : PHRASES[m.code].kind !== "minus").sort((a, b) => score(b) - score(a)).filter((m) => {
+			const group = PHRASES[m.code].group ?? m.code;
+			if (groups.has(group)) return false;
+			groups.add(group);
+			return true;
+		}).slice(0, limit);
+	}
+	var VERDICTS = {
+		friendly: {
+			trilliant: ["Невероятная находка!", "Такие ходы запоминают надолго!"],
+			brilliant: ["Блестяще!", "Очень красиво!"],
+			great: ["Замечательный ход!", "Отличное решение в сложный момент!"],
+			best: [
+				"Сильнейший ход.",
+				"Точно сыграно.",
+				"Лучше не придумать."
+			],
+			excellent: ["Отличный ход.", "Очень хорошо."],
+			good: ["Неплохой ход.", "Нормальное продолжение."],
+			book: ["Теоретический ход.", "Это известная теория."],
+			tricky: ["Хитро!", "Интересная ловушка."],
+			inaccuracy: ["Небольшая неточность.", "Можно было точнее."],
+			mistake: ["Это ошибка.", "Здесь стоило подумать ещё."],
+			blunder: ["Увы, это зевок.", "Обидный зевок."]
+		},
+		strict: {
+			trilliant: ["Триллиантовый ход."],
+			brilliant: ["Блестящий ход."],
+			great: ["Единственное верное решение."],
+			best: ["Сильнейший ход."],
+			excellent: ["Хороший ход."],
+			good: ["Приемлемо."],
+			book: ["Теория."],
+			tricky: ["Практичный, но не лучший ход."],
+			inaccuracy: ["Неточность."],
+			mistake: ["Ошибка."],
+			blunder: ["Зевок."]
+		},
+		tactical: {
+			trilliant: ["Вот это удар!"],
+			brilliant: ["Блестящий удар!", "Красота атаки!"],
+			great: ["Точно в цель!"],
+			best: ["Сильнейший ход.", "В самую точку."],
+			excellent: ["Энергично сыграно."],
+			good: ["Можно и так, но не хватает остроты.", "Слишком спокойно, но терпимо."],
+			book: ["Теория."],
+			tricky: ["Обожаю такие ловушки!"],
+			inaccuracy: ["Инициатива уходит.", "Неточность."],
+			mistake: ["Удар пропущен.", "Ошибка."],
+			blunder: ["Зевок!", "Грубый просмотр!"]
+		}
+	};
+	function compareWithBest(move, previous, tone) {
+		const best = move.linesBefore[0];
+		const bestEval = evalText(best, move.color);
+		if (move.playedUci === move.bestUci) return `${move.playedSan} и есть лучший ход (${bestEval}).`;
+		const why = say(pickMotifs(detectMotifs(move.fenBefore, move.bestUci, {
+			line: best.pvUci.slice(1),
+			previous: asPrevious(previous),
+			ply: move.ply
+		}), tone, 2));
+		return `Сыграно ${move.playedSan} (${evalText(move.evalAfter, move.color)}). Лучший ход ${move.bestSan} (${bestEval})${why ? `: ${why}` : ""}.`;
+	}
+	var isBad = (badge) => badge === "inaccuracy" || badge === "mistake" || badge === "blunder";
+	function asPrevious(move) {
+		if (!move) return null;
+		const to = move.playedUci.slice(2, 4);
+		const lost = Board.fromFen(move.fenBefore).get(to)?.type;
+		return {
+			to,
+			captured: move.playedSan.includes("x"),
+			...lost && { lost }
+		};
+	}
+	function collectFacts({ move, previous, isRepetition }) {
+		const last = asPrevious(previous);
+		const replies = move.evalAfter.pvUci;
+		const bestLine = move.linesBefore[0].pvUci;
+		const isBest = move.playedUci === move.bestUci;
+		const played = detectMotifs(move.fenBefore, move.playedUci, {
+			line: replies,
+			previous: last,
+			ply: move.ply,
+			isRepetition: isRepetition ?? false
+		});
+		return {
+			played,
+			best: isBest ? played : detectMotifs(move.fenBefore, move.bestUci, {
+				line: bestLine.slice(1),
+				previous: last,
+				ply: move.ply
+			}),
+			reply: replies[0] ? detectMotifs(move.fenAfter, replies[0], {
+				line: replies.slice(1),
+				previous: asPrevious(move),
+				ply: move.ply + 1
+			}) : [],
+			replySan: move.evalAfter.pvSan[0] ?? null
+		};
+	}
+	function say(motifs) {
+		const phrases = motifs.map(describeMotif);
+		const simple = phrases.filter((phrase) => !/[:,]/.test(phrase));
+		const long = phrases.find((phrase) => /[:,]/.test(phrase));
+		return joinAnd(long ? [...simple, long] : simple);
+	}
+	var inMoves = (n) => `${n} ${plural(n, "ход", "хода", "ходов")}`;
+	function standing(winPct) {
+		if (winPct >= 85) return {
+			was: "Партия была выиграна",
+			now: "победа близка"
+		};
+		if (winPct >= 62) return {
+			was: "Был явный перевес",
+			now: "перевес уже невелик"
+		};
+		if (winPct > 38) return {
+			was: "Игра была равной",
+			now: "шансы равны"
+		};
+		if (winPct > 15) return {
+			was: "Положение было трудным",
+			now: "приходится защищаться"
+		};
+		return {
+			was: "Положение было тяжёлым",
+			now: "партия проиграна"
+		};
+	}
+	function failedSacrifice(motif, move) {
+		if (!motif.code.startsWith("sacrifice")) return motif;
+		const isMoved = motif.piece?.square === move.playedUci.slice(2, 4);
+		return {
+			...motif,
+			code: isMoved ? "hangs_moved_piece" : "undefends_piece"
+		};
+	}
+	function mateProblem(move, facts) {
+		const best = move.linesBefore[0];
+		const after = move.evalAfter;
+		if (after.mateIn !== null && after.mateIn < 0 && !(best.mateIn !== null && best.mateIn < 0)) return `Теперь соперник ставит мат в ${inMoves(-after.mateIn)}, начиная с ${facts.replySan}.`;
+		if (best.mateIn !== null && best.mateIn > 0 && !(after.mateIn !== null && after.mateIn > 0)) return `Упущен мат в ${inMoves(best.mateIn)}.`;
+		return null;
+	}
+	function whyBad(move, facts, tone) {
+		const best = move.linesBefore[0];
+		const after = move.evalAfter;
+		const mate = mateProblem(move, facts);
+		if (mate) return mate;
+		const punish = pickMotifs(facts.reply, tone, 1, ["tactic", "attack"]).filter((m) => PHRASES[m.code].weight >= 50);
+		if (punish.length > 0 && facts.replySan) return `Соперник отвечает ${facts.replySan} и ${say(punish)}.`;
+		const from = standing(best.winPct);
+		const to = standing(after.winPct);
+		if (from.was !== to.was) return `${from.was}, а теперь ${to.now}.`;
+		return `Оценка меняется с ${evalText(best, move.color)} на ${evalText(after, move.color)}.`;
+	}
+	function formatLine(fen, sans, limit = 6) {
+		const [, turn, , , , fullmove] = fen.split(" ");
+		let number = Number(fullmove);
+		let white = turn === "w";
+		return sans.slice(0, limit).map((san, i) => {
+			const prefix = white ? `${number}. ` : i === 0 ? `${number}… ` : "";
+			if (!white) number += 1;
+			white = !white;
+			return prefix + san;
+		}).join(" ");
+	}
+	var findShare = ({ pro }) => pro.humanFindPct < 1 ? "меньше 1%" : `${Math.round(pro.humanFindPct)}%`;
+	var isRare = (move) => [
+		"trilliant",
+		"brilliant",
+		"great"
+	].includes(move.badge) && move.pro !== null && move.pro.humanFindPct <= 15;
+	function humanContext(move, elo) {
+		const { pro } = move;
+		if (!pro) return null;
+		const favourite = pro.amateurTopMoves[0];
+		const parts = [`Так сыграли бы ${findShare(move)} игроков с рейтингом около ${elo}.`];
+		if (favourite.uci !== move.playedUci) parts.push(`Чаще всего здесь выбирают ${favourite.san} (${Math.round(favourite.probability * 100)}%).`);
+		else if (isBad(move.badge)) parts.push("Это типичная ошибка: рука сама тянется к этому ходу.");
+		if (pro.sharpness > 55) parts.push("Позиция критически острая: почти любой другой ход меняет результат.");
+		return parts.join(" ");
+	}
+	function explainMove(input) {
+		const { move, tone } = input;
+		const facts = collectFacts(input);
+		const bad = isBad(move.badge);
+		const isBest = move.playedUci === move.bestUci;
+		const best = move.linesBefore[0];
+		const bestText = `${move.bestSan} (${evalText(best, move.color)})`;
+		const pluses = pickMotifs(facts.played, tone, 3);
+		const honest = bad ? pluses.filter((m) => PHRASES[m.code].kind !== "tactic") : pluses;
+		const minuses = pickMotifs(bad ? facts.played.map((m) => failedSacrifice(m, move)) : facts.played, tone, 2, ["minus"]).filter((m) => PHRASES[m.code].group !== "hang" || bad);
+		const better = pickMotifs(facts.best, tone, 2);
+		const verdicts = VERDICTS[tone][move.badge];
+		const short = [verdicts[move.ply % verdicts.length]];
+		if (bad) {
+			const hang = minuses.find((m) => PHRASES[m.code].group === "hang");
+			short.push(hang && !mateProblem(move, facts) ? `${move.playedSan} ${describeMotif(hang)}.` : whyBad(move, facts, tone));
+			short.push(better.length > 0 ? `Сильнее ${bestText}: ${say(better.slice(0, 1))}.` : `Сильнее ${bestText}.`);
+		} else if (move.badge === "book" && input.openingRu) short.push(`${input.openingRu}.`);
+		else {
+			if (honest.length > 0) short.push(`${move.playedSan} ${say(honest.slice(0, 2))}.`);
+			if (isRare(move)) short.push(`Его нашли бы лишь ${findShare(move)} игроков.`);
+			if (move.badge === "tricky") short.push(`Объективно сильнее ${bestText}, но сопернику теперь легко ошибиться.`);
+			else if (!isBest && move.winLossPct > 1.5) short.push(`Чуть точнее ${bestText}.`);
+		}
+		const sections = [];
+		const add = (title, ...sentences) => {
+			const text = sentences.filter(Boolean).join(" ");
+			if (text) sections.push({
+				title,
+				text
+			});
+		};
+		add("Что сделал ход", honest.length > 0 && `${move.playedSan} ${say(honest)}.`, honest.length === 0 && !bad && `${move.playedSan} не меняет оценку: ${evalText(move.evalAfter, move.color)}.`, minuses.length > 0 && `${honest.length > 0 ? "Минус:" : move.playedSan} ${say(minuses)}.`);
+		if (bad) add("В чём проблема", whyBad(move, facts, tone));
+		if (!isBest) add(bad ? "Как было лучше" : "Другой сильный ход", better.length > 0 ? `${bestText}: ${say(better)}.` : `${bestText}.`, best.pvSan.length > 1 && `Вариант: ${formatLine(move.fenBefore, best.pvSan)}.`);
+		else if (move.evalAfter.pvSan.length > 1) add("Как продолжить", `Главный вариант: ${formatLine(move.fenBefore, best.pvSan)}.`);
+		if (facts.replySan && move.evalAfter.mateIn !== 0) {
+			const threat = pickMotifs(facts.reply, tone, 2);
+			add("Лучший ответ соперника", threat.length > 0 ? `${facts.replySan} ${say(threat)}.` : `${facts.replySan}.`);
+		}
+		add("Как играют люди", humanContext(move, input.elo));
+		return {
+			motifs: [...new Set(facts.played.map((motif) => motif.code))],
+			short: short.join(" "),
+			sections,
+			detailed: sections.map(({ title, text }) => `${title}. ${text}`).join("\n")
+		};
+	}
+	var LLM_DEFAULTS = {
+		gemini: {
+			labelRu: "Gemini",
+			model: "gemini-flash-latest"
+		},
+		claude: {
+			labelRu: "Claude",
+			model: "claude-opus-5-6"
+		},
+		ollama: {
+			labelRu: "Ollama на этом компьютере",
+			model: "llama3.1"
+		}
+	};
+	var NO_LLM = {
+		provider: "none",
+		apiKey: "",
+		model: ""
+	};
+	var isLlmReady = ({ provider, apiKey }) => provider === "ollama" || provider !== "none" && apiKey !== "";
+	var TIMEOUT_MS = 9e4;
+	var TONE_PROMPT = {
+		friendly: "Говори дружелюбно и понятно, поддерживай ученика.",
+		strict: "Говори сухо, коротко и по существу, как строгий гроссмейстер.",
+		tactical: "Делай акцент на атаке, инициативе и жертвах."
+	};
+	var systemPrompt = (tone) => [
+		"Ты шахматный тренер. Объясни один ход партии на грамотном русском языке, 4–7 предложений.",
+		TONE_PROMPT[tone],
+		"Используй только факты из JSON. Не считай варианты сам и не называй ходов, которых нет в JSON.",
+		"Если какого-то факта нет, не упоминай его. Ходы пиши в той же записи, что в JSON.",
+		"Оценки даны со стороны белых. Ответь обычным текстом без заголовков, списков и разметки."
+	].join(" ");
+	function buildFacts(move, explanation, elo) {
+		return {
+			позиция_до_хода: move.fenBefore,
+			ходят: move.color === "w" ? "белые" : "чёрные",
+			сыграно: move.playedSan,
+			категория: move.badge,
+			оценка_после_хода: evalText(move.evalAfter, move.color),
+			лучший_ход: move.bestSan,
+			варианты_движка: move.linesBefore.map((line) => ({
+				оценка: evalText(line, move.color),
+				вариант: formatLine(move.fenBefore, line.pvSan)
+			})),
+			продолжение_после_хода: formatLine(move.fenAfter, move.evalAfter.pvSan),
+			мотивы: explanation.motifs,
+			разбор: explanation.sections,
+			...move.pro && { люди: {
+				рейтинг: elo,
+				нашли_бы_процентов: Math.round(move.pro.humanFindPct),
+				популярные_ходы: move.pro.amateurTopMoves.map(({ san, probability }) => ({
+					ход: san,
+					процентов: Math.round(probability * 100)
+				})),
+				острота: move.pro.sharpness
+			} }
+		};
+	}
+	var SAN_TOKEN = /(?<![\p{L}\d])(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8]|[a-h]x[a-h][1-8]|[a-h][18]=[QRBN])(?![\p{L}\d])/gu;
+	var bare = (san) => san.replace(/[+#]/g, "");
+	function inventedMoves(text, move) {
+		const known = new Set([
+			move.playedSan,
+			move.bestSan,
+			...move.linesBefore.flatMap((line) => line.pvSan),
+			...move.evalAfter.pvSan,
+			...move.pro?.amateurTopMoves.map((item) => item.san) ?? []
+		].map(bare));
+		const pieces = piecesOnBoard(move.fenBefore).concat(piecesOnBoard(move.fenAfter));
+		return [...new Set(text.match(SAN_TOKEN) ?? [])].filter((san) => !known.has(san) && !pieces.includes(san));
+	}
+	function piecesOnBoard(fen) {
+		const result = [];
+		fen.split(" ")[0].split("/").forEach((row, index) => {
+			let file = 0;
+			for (const symbol of row) if (/\d/.test(symbol)) file += Number(symbol);
+			else {
+				if (!/p/i.test(symbol)) result.push(`${symbol.toUpperCase()}${"abcdefgh"[file]}${8 - index}`);
+				file += 1;
+			}
+		});
+		return result;
+	}
+	var list = (value) => Array.isArray(value) ? value : [];
+	var joinText = (parts) => parts.map((part) => part.text).filter((t) => typeof t === "string").join("");
+	function providerCall({ provider, apiKey, model }, system, user) {
+		switch (provider) {
+			case "claude": return {
+				url: "https://api.anthropic.com/v1/messages",
+				headers: {
+					"x-api-key": apiKey,
+					"anthropic-version": "2026-10-21",
+					"anthropic-dangerous-direct-browser-access": "true",
+					...model === LLM_DEFAULTS.claude.model && { "anthropic-beta": "server-side-fallback-2026-07-01" }
+				},
+				body: {
+					model,
+					max_tokens: 16e3,
+					output_config: { effort: "low" },
+					system,
+					messages: [{
+						role: "user",
+						content: user
+					}],
+					...model === LLM_DEFAULTS.claude.model && { fallbacks: "default" }
+				},
+				read: (data) => {
+					const { content, stop_reason } = data;
+					if (stop_reason === "refusal") throw new Error("Модель отказалась отвечать на этот запрос.");
+					return joinText(list(content).filter((block) => block.type === "text"));
+				}
+			};
+			case "gemini": return {
+				url: `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+				headers: { "x-goog-api-key": apiKey },
+				body: {
+					systemInstruction: { parts: [{ text: system }] },
+					contents: [{
+						role: "user",
+						parts: [{ text: user }]
+					}]
+				},
+				read: (data) => {
+					const [candidate] = list(data.candidates);
+					return joinText(list((candidate?.content)?.parts));
+				}
+			};
+			default: return {
+				url: "http://localhost:11434/api/chat",
+				headers: {},
+				body: {
+					model,
+					stream: false,
+					messages: [{
+						role: "system",
+						content: system
+					}, {
+						role: "user",
+						content: user
+					}]
+				},
+				read: (data) => String(data.message?.content ?? "")
+			};
+		}
+	}
+	function httpError(status, provider) {
+		if (status === 401 || status === 403) return provider === "ollama" ? "Ollama отклонила запрос с сайта: разрешите его переменной OLLAMA_ORIGINS." : "Ключ не принят: проверьте его в настройках.";
+		if (status === 404) return "Модель не найдена: проверьте её название в настройках.";
+		if (status === 429) return "Превышен лимит запросов: попробуйте чуть позже.";
+		if (status >= 500) return "Сервис ИИ временно недоступен.";
+		return `Сервис ИИ ответил ошибкой ${status}.`;
+	}
+	async function askCoach(settings, move, explanation, tone, elo) {
+		assertAnalysisAllowed();
+		const facts = JSON.stringify(buildFacts(move, explanation, elo));
+		const call = providerCall(settings, systemPrompt(tone), facts);
+		let response;
+		try {
+			response = await requestJson(call.url, {
+				headers: call.headers,
+				body: call.body,
+				timeoutMs: TIMEOUT_MS
+			});
+		} catch (error) {
+			throw new Error(settings.provider === "ollama" ? "Ollama не отвечает: проверьте, что она запущена на этом компьютере." : `Не удалось связаться с ИИ: ${error.message}.`);
+		}
+		if (response.status !== 200) throw new Error(httpError(response.status, settings.provider));
+		const text = call.read(response.data).trim();
+		if (!text) throw new Error("ИИ прислал пустой ответ.");
+		const invented = inventedMoves(text, move);
+		if (invented.length > 0) throw new Error(`Ответ ИИ скрыт: в нём есть ходы не из анализа (${invented.join(", ")}). Попробуйте ещё раз.`);
+		return text;
+	}
+	var david_default = "data:image/png;base64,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";
+	var TONES = {
+		friendly: {
+			labelRu: "Дружелюбный",
+			hintRu: "Понятно и с поддержкой"
+		},
+		strict: {
+			labelRu: "Строгий гроссмейстер",
+			hintRu: "Сухо и по сути"
+		},
+		tactical: {
+			labelRu: "Тактик-агрессор",
+			hintRu: "Атака и жертвы на первом месте"
+		}
+	};
+	var DAVID = {
+		id: "david",
+		nameRu: "Дэвид",
+		avatarDataUrl: david_default,
+		url: ""
+	};
+	function loadChoice() {
+		const saved = readSetting("coach", {});
+		return {
+			id: typeof saved.id === "string" ? saved.id : DAVID.id,
+			tone: saved.tone && saved.tone in TONES ? saved.tone : "friendly"
+		};
+	}
+	var saveChoice = (choice) => writeSetting("coach", choice);
+	function coachList(harvested, tone) {
+		const david = harvested.find((coach) => coach.id === DAVID.id);
+		const others = harvested.filter((coach) => coach.id !== DAVID.id);
+		others.sort((a, b) => a.nameRu.localeCompare(b.nameRu, "ru"));
+		return [{
+			...david ?? DAVID,
+			source: david ? "chesscom_harvested" : "bundled"
+		}, ...others.map((coach) => ({
+			...coach,
+			source: "chesscom_harvested"
+		}))].map(({ id, nameRu, avatarDataUrl, source }) => ({
+			id,
+			nameRu,
+			avatarDataUrl,
+			source,
+			tone
+		}));
+	}
+	function voiceScore(voice) {
+		let score = 0;
+		if (/natural|neural|online/i.test(voice.name)) score += 4;
+		if (/google|yandex/i.test(voice.name)) score += 3;
+		if (/enhanced|premium|milena|yuri/i.test(voice.name)) score += 2;
+		if (voice.default) score += 1;
+		return score;
+	}
+	function pickRussianVoice(voices) {
+		return voices.filter((voice) => /^ru\b/i.test(voice.lang.replace("_", "-"))).sort((a, b) => voiceScore(b) - voiceScore(a))[0] ?? null;
+	}
+	var isSpeechSupported = () => typeof speechSynthesis !== "undefined";
+	function speak(text) {
+		if (!isSpeechSupported()) return;
+		speechSynthesis.cancel();
+		const utterance = new SpeechSynthesisUtterance(toSpeech(text));
+		utterance.lang = "ru-RU";
+		const voice = pickRussianVoice(speechSynthesis.getVoices());
+		if (voice) utterance.voice = voice;
+		speechSynthesis.speak(utterance);
+	}
+	function stopSpeaking() {
+		if (isSpeechSupported()) speechSynthesis.cancel();
 	}
 	function formatClock(seconds) {
 		const whole = Math.floor(seconds);
@@ -5467,52 +7976,78 @@
 	function moveNumber(move) {
 		return `${move.fenBefore.split(" ")[5]}${move.color === "w" ? ". " : "… "}`;
 	}
-	function describeMove(move) {
-		if (move.evalAfter.mateIn === 0) return "Мат! Партия завершена.";
-		const best = `${move.bestSan} (${formatEval(move.linesBefore[0], move.color)})`;
-		const isFirstLine = move.playedUci === move.bestUci;
-		switch (move.badge) {
-			case "trilliant": return "Триллиант! Единственный ход, который почти никто не находит.";
-			case "brilliant": return isFirstLine ? "Блестяще! Это сильнейший ход." : `Блестяще! Не уступает первой линии ${best}.`;
-			case "great": return "Замечательно! Единственный сильный ход в этой позиции.";
-			case "book": return "Теоретический ход.";
-			case "tricky": return `Авантюрно! Объективно сильнее ${best}, но сопернику теперь легко ошибиться.`;
-			case "best": return isFirstLine ? "Сильнейший ход: первая линия Stockfish." : `Не уступает первой линии ${best}.`;
-			case "excellent": return `Отличный ход. Чуть точнее ${best}.`;
-			case "good": return `Неплохой ход, но сильнее ${best}.`;
-			case "inaccuracy": return `Неточность. Сильнее было ${best}.`;
-			case "mistake": return `Ошибка. Следовало играть ${best}.`;
-			default: return `Зевок. Следовало играть ${best}.`;
-		}
-	}
-	function CoachCard({ move, clockSec, message }) {
-		return a("section", {
-			"aria-label": "Тренер Дэвид",
-			children: a("div", {
-				class: "coach",
-				children: [a("img", {
-					src: david_default,
-					alt: "Тренер Дэвид"
-				}), a("div", {
-					class: "bubble",
-					"aria-live": "polite",
-					children: move ? a($, { children: [
-						a("div", {
-							class: "bubble-head",
-							children: [
-								a(BadgeIcon, { badge: move.badge }),
-								a("span", { children: [moveNumber(move), move.playedSan] }),
-								a("span", {
-									class: "eval",
-									children: formatEval(move.evalAfter, move.color)
-								})
-							]
+	function CoachCard({ coach, move, clockSec, text }) {
+		return a$1("section", {
+			class: "coach",
+			"aria-label": `Тренер ${coach.nameRu}`,
+			children: [a$1("img", {
+				src: coach.avatarDataUrl,
+				alt: `Тренер ${coach.nameRu}`
+			}), a$1("div", {
+				class: "bubble",
+				"aria-live": "polite",
+				children: [move && a$1("div", {
+					class: "bubble-head",
+					children: [
+						a$1(BadgeIcon, { badge: move.badge }),
+						a$1("span", { children: [moveNumber(move), move.playedSan] }),
+						clockSec !== null && a$1("span", {
+							class: "clock",
+							title: "Осталось на часах",
+							children: formatClock(clockSec)
 						}),
-						a("p", { children: describeMove(move) }),
-						clockSec !== null && a("p", { children: ["Осталось на часах: ", formatClock(clockSec)] })
-					] }) : a("p", { children: message })
-				})]
-			})
+						a$1("span", {
+							class: "eval",
+							children: evalText(move.evalAfter, move.color)
+						})
+					]
+				}), a$1("p", { children: text })]
+			})]
+		});
+	}
+	function CoachMenu({ coaches, choice, onChange }) {
+		return a$1("section", {
+			class: "card coach-menu",
+			"aria-label": "Выбор тренера",
+			children: [
+				a$1("div", {
+					class: "portraits",
+					role: "group",
+					"aria-label": "Тренер",
+					children: coaches.map((coach) => a$1("button", {
+						type: "button",
+						"aria-pressed": coach.id === choice.id,
+						onClick: () => onChange({
+							...choice,
+							id: coach.id
+						}),
+						children: [a$1("img", {
+							src: coach.avatarDataUrl,
+							alt: ""
+						}), coach.nameRu]
+					}, coach.id))
+				}),
+				coaches.length === 1 && a$1("p", {
+					class: "muted small",
+					children: "Остальные портреты появятся сами, когда вы откроете на Chess.com выбор тренера."
+				}),
+				a$1("fieldset", { children: [a$1("legend", { children: "Стиль речи" }), Object.entries(TONES).map(([tone, { labelRu, hintRu }]) => a$1("label", { children: [a$1("input", {
+					type: "radio",
+					name: "cpc-tone",
+					checked: tone === choice.tone,
+					onChange: () => onChange({
+						...choice,
+						tone
+					})
+				}), a$1("span", { children: [
+					labelRu,
+					" ",
+					a$1("small", {
+						class: "muted",
+						children: hintRu
+					})
+				] })] }, tone))] })
+			]
 		});
 	}
 	var WIDTH = 396;
@@ -5544,10 +8079,10 @@
 		};
 		const active = hovered === null ? null : moves[hovered - 1];
 		const guide = hovered ?? selectedPly;
-		return a("div", {
+		return a$1("div", {
 			class: "graph",
 			children: [
-				a("svg", {
+				a$1("svg", {
 					viewBox: `0 0 ${WIDTH} ${HEIGHT}`,
 					preserveAspectRatio: "none",
 					role: "img",
@@ -5556,18 +8091,18 @@
 					onPointerLeave: () => setHovered(null),
 					onClick: (event) => onSelect(plyAt(event)),
 					children: [
-						a("path", {
+						a$1("path", {
 							d: `M0,${HEIGHT} L${line} L${end},${HEIGHT} Z`,
 							fill: "#f1efec"
 						}),
-						a("line", {
+						a$1("line", {
 							x1: "0",
 							x2: WIDTH,
 							y1: HEIGHT / 2,
 							y2: HEIGHT / 2,
 							class: "middle"
 						}),
-						guide !== null && a("line", {
+						guide !== null && a$1("line", {
 							x1: x(guide),
 							x2: x(guide),
 							y1: "0",
@@ -5576,7 +8111,7 @@
 						})
 					]
 				}),
-				moves.map((move) => move?.isKeyMoment && a("span", {
+				moves.map((move) => move?.isKeyMoment && a$1("span", {
 					class: "marker",
 					style: {
 						left: `${move.ply / moves.length * 100}%`,
@@ -5584,11 +8119,11 @@
 						background: BADGES[move.badge].color
 					}
 				}, move.ply)),
-				active && a("div", {
+				active && a$1("div", {
 					class: "tooltip",
 					style: hovered > moves.length / 2 ? { right: `${100 - hovered / moves.length * 100}%` } : { left: `${hovered / moves.length * 100}%` },
 					children: [
-						a("b", { children: formatEval(active.evalAfter, active.color) }),
+						a$1("b", { children: evalText(active.evalAfter, active.color) }),
 						" ",
 						moveNumber(active),
 						active.playedSan,
@@ -5597,6 +8132,55 @@
 					]
 				})
 			]
+		});
+	}
+	function ExplainCard({ explanation, askAi }) {
+		const [ai, setAi] = s({
+			status: "idle",
+			text: ""
+		});
+		const current = _(explanation);
+		y(() => {
+			current.current = explanation;
+			setAi({
+				status: "idle",
+				text: ""
+			});
+		}, [explanation]);
+		const ask = () => {
+			const asked = explanation;
+			const finish = (status) => (text) => {
+				if (current.current === asked) setAi({
+					status,
+					text
+				});
+			};
+			setAi({
+				status: "loading",
+				text: ""
+			});
+			askAi().then(finish("done"), (error) => finish("error")(error.message));
+		};
+		return a$1("section", {
+			class: "card explain",
+			"aria-label": "Пояснение хода",
+			children: [explanation.sections.map(({ title, text }) => a$1("div", { children: [a$1("h3", { children: title }), a$1("p", { children: text })] }, title)), askAi && a$1("div", {
+				"aria-live": "polite",
+				children: [
+					ai.status === "done" && a$1($, { children: [a$1("h3", { children: "Подробнее от тренера (ИИ)" }), a$1("p", { children: ai.text })] }),
+					ai.status === "error" && a$1("p", {
+						role: "alert",
+						children: ai.text
+					}),
+					ai.status !== "done" && a$1("button", {
+						type: "button",
+						class: "button",
+						disabled: ai.status === "loading",
+						onClick: ask,
+						children: ai.status === "loading" ? "Тренер думает…" : "✨ Подробнее от тренера (ИИ)"
+					})
+				]
+			})]
 		});
 	}
 	var AUTOPLAY_MS = 1e3;
@@ -5625,16 +8209,16 @@
 			current,
 			atEnd
 		]);
-		const button = (icon, label, disabled, action) => a("button", {
+		const button = (icon, label, disabled, action) => a$1("button", {
 			type: "button",
 			"aria-label": label,
 			title: label,
 			disabled,
 			onClick: action,
-			children: a("svg", {
+			children: a$1("svg", {
 				viewBox: "0 0 24 24",
 				"aria-hidden": "true",
-				children: a("path", {
+				children: a$1("path", {
 					d: ICONS[icon],
 					fill: "currentColor"
 				})
@@ -5644,7 +8228,7 @@
 			setPlaying(false);
 			onSelect(target);
 		};
-		return a("nav", {
+		return a$1("nav", {
 			class: "controls",
 			"aria-label": "Листание партии",
 			children: [
@@ -5669,7 +8253,7 @@
 			const offset = row.getBoundingClientRect().top - box.getBoundingClientRect().top;
 			box.scrollTop += offset - (box.clientHeight - row.clientHeight) / 2;
 		}, [selectedPly]);
-		return a("div", {
+		return a$1("div", {
 			class: "moves card",
 			role: "group",
 			"aria-label": "Ходы партии",
@@ -5677,29 +8261,29 @@
 			children: moves.flatMap((move, i) => {
 				const result = analysis[i];
 				const isSelected = move.ply === selectedPly;
-				const button = a("button", {
+				const button = a$1("button", {
 					type: "button",
 					class: "move",
 					"aria-pressed": isSelected,
 					ref: isSelected ? selected : void 0,
 					onClick: () => onSelect(move.ply),
 					children: [
-						result && a(BadgeIcon, { badge: result.badge }),
-						a("span", { children: move.san }),
-						result && a("span", {
+						result && a$1(BadgeIcon, { badge: result.badge }),
+						a$1("span", { children: move.san }),
+						result && a$1("span", {
 							class: "score",
-							children: formatEval(result.evalAfter, move.color)
+							children: evalText(result.evalAfter, move.color)
 						})
 					]
 				}, move.ply);
-				const number = a("span", {
+				const number = a$1("span", {
 					class: "number",
 					children: [move.fenBefore.split(" ")[5], "."]
 				}, `n${move.ply}`);
 				if (move.color === "w") return [number, button];
 				return i === 0 ? [
 					number,
-					a("span", { children: "…" }, "gap"),
+					a$1("span", { children: "…" }, "gap"),
 					button
 				] : [button];
 			})
@@ -5734,10 +8318,10 @@
 	};
 	function ProMetricsCard({ move, elo, message }) {
 		const pro = move?.pro;
-		if (!move || !pro) return a("section", {
+		if (!move || !pro) return a$1("section", {
 			class: "card pro",
 			"aria-label": "Pro-метрики",
-			children: [a("h3", { children: "Pro-метрики" }), a("p", {
+			children: [a$1("h3", { children: "Pro-метрики" }), a$1("p", {
 				class: "muted",
 				children: message
 			})]
@@ -5750,50 +8334,50 @@
 			probability: pro.humanFindPct / 100,
 			source: top[0].source
 		}];
-		return a("section", {
+		return a$1("section", {
 			class: "card pro",
 			"aria-label": "Pro-метрики",
 			children: [
-				a("dl", {
+				a$1("dl", {
 					class: "tiles",
 					children: [
-						a("div", { children: [a("dt", { children: "Нашли бы" }), a("dd", { children: formatPercent(pro.humanFindPct) })] }),
-						a("div", { children: [a("dt", { children: "Острота" }), a("dd", { children: [
-							a("span", {
+						a$1("div", { children: [a$1("dt", { children: "Нашли бы" }), a$1("dd", { children: formatPercent(pro.humanFindPct) })] }),
+						a$1("div", { children: [a$1("dt", { children: "Острота" }), a$1("dd", { children: [
+							a$1("span", {
 								class: "dot",
 								style: { background: level.color }
 							}),
 							pro.sharpness,
-							a("small", { children: level.labelRu })
+							a$1("small", { children: level.labelRu })
 						] })] }),
-						a("div", { children: [a("dt", { children: "Рейтинг*" }), a("dd", { children: formatDelta(pro.moveRatingDelta) })] })
+						a$1("div", { children: [a$1("dt", { children: "Рейтинг*" }), a$1("dd", { children: formatDelta(pro.moveRatingDelta) })] })
 					]
 				}),
-				a("h3", { children: "Что сыграли бы любители" }),
-				a("ul", {
+				a$1("h3", { children: "Что сыграли бы любители" }),
+				a$1("ul", {
 					class: "bars",
-					children: rows.map((item) => a("li", {
+					children: rows.map((item) => a$1("li", {
 						class: item.uci === move.playedUci ? "played" : void 0,
 						children: [
-							a("span", {
+							a$1("span", {
 								class: "san",
 								children: item.san
 							}),
-							a("span", {
+							a$1("span", {
 								class: "bar",
-								children: a("span", { style: {
+								children: a$1("span", { style: {
 									width: `${item.probability * 100}%`,
 									background: barColor(item.uci, move)
 								} })
 							}),
-							a("span", {
+							a$1("span", {
 								class: "value",
 								children: formatPercent(item.probability * 100)
 							})
 						]
 					}, item.uci))
 				}),
-				a("p", {
+				a$1("p", {
 					class: "muted small",
 					children: [
 						SOURCE_RU[top[0].source],
@@ -5809,38 +8393,110 @@
 		if (uci === move.bestUci) return "#81b64c";
 		return uci === move.playedUci && move.winLossPct > 6.5 ? "#fa6a3d" : "#c9a24b";
 	}
-	function Settings({ token, onSave }) {
-		const [value, setValue] = s(token);
+	function Settings({ keys, onSave }) {
+		const [draft, setDraft] = s(keys);
 		const [saved, setSaved] = s(false);
-		return a("details", {
+		const edit = (change) => {
+			setDraft({
+				...draft,
+				...change
+			});
+			setSaved(false);
+		};
+		const { llm } = draft;
+		const defaults = llm.provider === "none" ? null : LLM_DEFAULTS[llm.provider];
+		return a$1("details", {
 			class: "card settings",
-			children: [a("summary", { children: "Настройки" }), a("form", {
+			children: [a$1("summary", { children: "Настройки" }), a$1("form", {
 				class: "manual",
 				onSubmit: (event) => {
 					event.preventDefault();
-					onSave(value.trim());
+					onSave({
+						lichessToken: draft.lichessToken.trim(),
+						llm: {
+							...llm,
+							apiKey: llm.apiKey.trim(),
+							model: llm.model.trim() || (defaults?.model ?? "")
+						}
+					});
 					setSaved(true);
 				},
 				children: [
-					a("label", {
+					a$1("label", {
 						for: "cpc-token",
 						children: "Токен Lichess (необязательно)"
 					}),
-					a("p", {
+					a$1("p", {
 						class: "muted small",
-						children: "С ним проценты в дебюте уточняются по реальным партиям Lichess. Создайте на сайте Lichess личный токен без единой галочки прав. Он хранится только в вашем браузере."
+						children: "С ним проценты в дебюте уточняются по реальным партиям Lichess. Создайте на сайте Lichess личный токен без единой галочки прав."
 					}),
-					a("input", {
+					a$1("input", {
 						id: "cpc-token",
 						type: "password",
 						autocomplete: "off",
-						value,
-						onInput: (event) => {
-							setValue(event.currentTarget.value);
-							setSaved(false);
-						}
+						value: draft.lichessToken,
+						onInput: (event) => edit({ lichessToken: event.currentTarget.value })
 					}),
-					a("button", {
+					a$1("label", {
+						for: "cpc-llm",
+						children: "Рассказ от ИИ (необязательно)"
+					}),
+					a$1("p", {
+						class: "muted small",
+						children: "Модель получает только посчитанные факты об одном ходе. Запросы оплачиваются по вашему ключу."
+					}),
+					a$1("select", {
+						id: "cpc-llm",
+						value: llm.provider,
+						onChange: (event) => {
+							const provider = event.currentTarget.value;
+							edit({ llm: {
+								provider,
+								apiKey: "",
+								model: provider === "none" ? "" : LLM_DEFAULTS[provider].model
+							} });
+						},
+						children: [a$1("option", {
+							value: "none",
+							children: "Выключен"
+						}), Object.entries(LLM_DEFAULTS).map(([id, { labelRu }]) => a$1("option", {
+							value: id,
+							children: labelRu
+						}, id))]
+					}),
+					defaults && a$1($, { children: [
+						llm.provider !== "ollama" && a$1($, { children: [a$1("label", {
+							for: "cpc-llm-key",
+							children: "Ключ API"
+						}), a$1("input", {
+							id: "cpc-llm-key",
+							type: "password",
+							autocomplete: "off",
+							value: llm.apiKey,
+							onInput: (event) => edit({ llm: {
+								...llm,
+								apiKey: event.currentTarget.value
+							} })
+						})] }),
+						a$1("label", {
+							for: "cpc-llm-model",
+							children: "Модель"
+						}),
+						a$1("input", {
+							id: "cpc-llm-model",
+							value: llm.model,
+							spellcheck: false,
+							onInput: (event) => edit({ llm: {
+								...llm,
+								model: event.currentTarget.value
+							} })
+						})
+					] }),
+					a$1("p", {
+						class: "muted small",
+						children: "Ключи хранятся только в вашем браузере, в настройках Tampermonkey."
+					}),
+					a$1("button", {
 						type: "submit",
 						class: "button",
 						children: saved ? "Сохранено" : "Сохранить"
@@ -5853,69 +8509,94 @@
 	var percent = (value) => value === null || value === void 0 ? "—" : `${Math.round(value)}%`;
 	function Summary({ game, moves, accuracy, ratings }) {
 		const count = (color, badge) => moves.filter((move) => move?.color === color && move.badge === badge).length;
-		return a("section", {
+		return a$1("section", {
 			class: "card",
 			"aria-label": "Сводка партии",
-			children: [a("table", {
+			children: [a$1("table", {
 				class: "summary",
-				children: [a("thead", { children: a("tr", { children: [
-					a("td", { children: game.result === "*" ? "" : game.result.replaceAll("1/2", "½") }),
-					a("th", {
+				children: [a$1("thead", { children: a$1("tr", { children: [
+					a$1("td", { children: game.result === "*" ? "" : game.result.replaceAll("1/2", "½") }),
+					a$1("th", {
 						scope: "col",
 						children: player(game.white)
 					}),
-					a("th", {
+					a$1("th", {
 						scope: "col",
 						children: player(game.black)
 					})
-				] }) }), a("tbody", { children: [
-					a("tr", {
+				] }) }), a$1("tbody", { children: [
+					a$1("tr", {
 						class: "accuracy",
 						children: [
-							a("th", {
+							a$1("th", {
 								scope: "row",
 								children: "Точность"
 							}),
-							a("td", { children: percent(accuracy?.white) }),
-							a("td", { children: percent(accuracy?.black) })
+							a$1("td", { children: percent(accuracy?.white) }),
+							a$1("td", { children: percent(accuracy?.black) })
 						]
 					}),
-					a("tr", {
+					a$1("tr", {
 						class: "rating",
 						children: [
-							a("th", {
+							a$1("th", {
 								scope: "row",
 								children: "Рейтинг*"
 							}),
-							a("td", { children: ratings?.white ?? "—" }),
-							a("td", { children: ratings?.black ?? "—" })
+							a$1("td", { children: ratings?.white ?? "—" }),
+							a$1("td", { children: ratings?.black ?? "—" })
 						]
 					}),
-					BADGE_ORDER.map((badge) => a("tr", { children: [
-						a("th", {
+					BADGE_ORDER.map((badge) => a$1("tr", { children: [
+						a$1("th", {
 							scope: "row",
-							children: a("span", {
+							children: a$1("span", {
 								class: "label",
-								children: [a(BadgeIcon, { badge }), BADGES[badge].labelRu]
+								children: [a$1(BadgeIcon, { badge }), BADGES[badge].labelRu]
 							})
 						}),
-						a("td", { children: count("w", badge) }),
-						a("td", { children: count("b", badge) })
+						a$1("td", { children: count("w", badge) }),
+						a$1("td", { children: count("b", badge) })
 					] }, badge))
 				] })]
-			}), a("p", {
+			}), a$1("p", {
 				class: "muted small",
 				children: "* Оценка уровня игры в этой партии, а не официальный рейтинг."
 			})]
 		});
 	}
+	var VARIATION_PLIES = 6;
+	var VARIATION_STEP_MS = 1100;
+	function variationFens(move) {
+		const chess = new Chess(move.fenBefore);
+		const fens = [chess.fen()];
+		for (const san of move.linesBefore[0].pvSan.slice(0, VARIATION_PLIES)) {
+			chess.move(san);
+			fens.push(chess.fen());
+		}
+		return fens;
+	}
+	var positionKey = (fen) => fen.split(" ").slice(0, 4).join(" ");
+	function isRepetition(game, ply) {
+		const key = positionKey(game.moves[ply - 1].fenAfter);
+		return [game.initialFen, ...game.moves.slice(0, ply).map((move) => move.fenAfter)].filter((fen) => positionKey(fen) === key).length >= 3;
+	}
+	function loadKeys() {
+		return {
+			lichessToken: readSetting("lichessToken", ""),
+			llm: {
+				...NO_LLM,
+				...readSetting("llm", {})
+			}
+		};
+	}
 	function LauncherButton({ onOpen }) {
-		return a("button", {
+		return a$1("button", {
 			type: "button",
 			class: "launcher",
 			onClick: onOpen,
-			children: [a("img", {
-				src: david_default,
+			children: [a$1("img", {
+				src: coachList([], "friendly")[0].avatarDataUrl,
 				alt: ""
 			}), "Pro-разбор (Дэвид)"]
 		});
@@ -5923,29 +8604,29 @@
 	function ManualPgn({ onSubmit }) {
 		const [pgn, setPgn] = s("");
 		const [error, setError] = s(null);
-		return a("form", {
+		return a$1("form", {
 			class: `manual card${error ? " error" : ""}`,
 			onSubmit: (event) => {
 				event.preventDefault();
 				setError(onSubmit(pgn));
 			},
 			children: [
-				a("label", {
+				a$1("label", {
 					for: "cpc-pgn",
 					children: "Вставьте PGN партии"
 				}),
-				a("textarea", {
+				a$1("textarea", {
 					id: "cpc-pgn",
 					value: pgn,
 					spellcheck: false,
 					placeholder: "1. e4 e5 2. Nf3 Nc6 …",
 					onInput: (event) => setPgn(event.currentTarget.value)
 				}),
-				error && a("p", {
+				error && a$1("p", {
 					role: "alert",
 					children: error
 				}),
-				a("button", {
+				a$1("button", {
 					type: "submit",
 					class: "button primary",
 					children: "Разобрать PGN"
@@ -5978,13 +8659,19 @@
 		if (state.status !== "done") return "Посчитаются вместе с разбором партии.";
 		return isMoveSelected ? "Для этого хода метрик нет." : "Выберите ход, чтобы увидеть метрики.";
 	}
-	function ShadowPanel({ session, verdict, capture, onShowPly, onClose }) {
+	function ShadowPanel({ session, verdict, capture, harvested, onShowPly, onScene, onClose }) {
 		const [state, setState] = s(session.state);
 		const [profile, setProfile] = s(() => {
 			const saved = readSetting("depthProfile", "standard");
 			return saved in PROFILES ? saved : "standard";
 		});
-		const [lichessToken, setLichessToken] = s(() => readSetting("lichessToken", ""));
+		const [keys, setKeys] = s(loadKeys);
+		const [choice, setChoice] = s(loadChoice);
+		const [isMenuOpen, setMenuOpen] = s(false);
+		const [voice, setVoice] = s(() => isSpeechSupported() && readSetting("voice", false));
+		const [isExplaining, setExplaining] = s(false);
+		const [variationStep, setVariationStep] = s(null);
+		const [isVariationPlaying, setVariationPlaying] = s(false);
 		const [selectedPly, setSelectedPly] = s(null);
 		const [manual, setManual] = s(false);
 		const [captureError, setCaptureError] = s(null);
@@ -5996,7 +8683,7 @@
 			setCaptureError(null);
 			session.start(game, {
 				profile,
-				lichessToken
+				lichessToken: keys.lichessToken
 			});
 		};
 		const analysePage = () => {
@@ -6027,14 +8714,118 @@
 		const keyPlies = state.moves.flatMap((move) => move?.isKeyMoment ? [move.ply] : []);
 		const previousKey = keyPlies.findLast((ply) => ply < (selectedPly ?? 0));
 		const nextKey = keyPlies.find((ply) => ply > (selectedPly ?? 0));
+		const coaches = coachList(harvested, choice.tone);
+		const coach = coaches.find((item) => item.id === choice.id) ?? coaches[0];
+		const elo = game ? playerElo(game, selected?.color ?? "w") : 0;
+		const explanation = A(() => game && selected ? explainMove({
+			move: selected,
+			previous: state.moves[index - 1] ?? null,
+			openingRu: state.opening?.nameRu ?? null,
+			tone: choice.tone,
+			elo,
+			isRepetition: isRepetition(game, selected.ply)
+		}) : null, [
+			game,
+			selected,
+			choice.tone
+		]);
+		const variation = A(() => selected ? variationFens(selected) : [], [selected]);
+		const lastStep = variation.length - 1;
+		const closeVariation = () => {
+			setVariationStep(null);
+			setVariationPlaying(false);
+		};
+		const toggleBest = () => {
+			if (!selected) return;
+			if (variationStep === null) setVariationStep(0);
+			else closeVariation();
+		};
+		y(closeVariation, [selectedPly, game]);
 		y(() => {
-			if (game && selectedPly !== null) onShowPly(game, selectedPly);
-		}, [game, selectedPly]);
+			if (!isVariationPlaying || variationStep === null) return void 0;
+			if (variationStep >= lastStep) {
+				setVariationPlaying(false);
+				return;
+			}
+			const timer = setTimeout(() => setVariationStep(variationStep + 1), VARIATION_STEP_MS);
+			return () => clearTimeout(timer);
+		}, [
+			isVariationPlaying,
+			variationStep,
+			lastStep
+		]);
+		y(() => {
+			if (!game || selectedPly === null) onScene(null);
+			else if (variationStep === null || !selected) {
+				onShowPly(game, selectedPly);
+				const played = game.moves[selectedPly - 1];
+				onScene({
+					fen: played.fenAfter,
+					...selected && { badge: {
+						square: played.uci.slice(2, 4),
+						badge: selected.badge
+					} }
+				});
+			} else if (variationStep === 0) {
+				const squares = {
+					from: selected.bestUci.slice(0, 2),
+					to: selected.bestUci.slice(2, 4)
+				};
+				onShowPly(game, selectedPly - 1);
+				onScene({
+					fen: selected.fenBefore,
+					arrow: squares,
+					highlights: [squares.from, squares.to],
+					isVariation: selectedPly === 1
+				});
+			} else {
+				const uci = selected.linesBefore[0].pvUci[variationStep - 1];
+				onScene({
+					fen: variation[variationStep],
+					highlights: [uci.slice(0, 2), uci.slice(2, 4)],
+					isVariation: true
+				});
+			}
+		}, [
+			game,
+			selectedPly,
+			selected,
+			variationStep
+		]);
+		y(() => () => {
+			onScene(null);
+			stopSpeaking();
+		}, []);
+		const coachText = variationStep !== null && selected ? variationStep === 0 ? compareWithBest(selected, state.moves[index - 1] ?? null, choice.tone) : `Вариант: ${formatLine(selected.fenBefore, selected.linesBefore[0].pvSan, variationStep)}` : explanation?.short ?? coachMessage(state, verdict);
+		y(() => {
+			if (!voice) return;
+			if (variationStep) return;
+			if (isExplaining && explanation && variationStep === null) speak(explanation.sections.map(({ text }) => text).join(" "));
+			else if (explanation) speak(coachText);
+			else stopSpeaking();
+		}, [
+			voice,
+			explanation,
+			isExplaining,
+			variationStep === 0
+		]);
 		y(() => {
 			const onKeyDown = (event) => {
 				const target = event.composedPath()[0];
 				const typing = target instanceof HTMLElement && (target.isContentEditable || target.matches("textarea, select, input"));
 				if (!game || typing || event.ctrlKey || event.altKey || event.metaKey) return;
+				const action = {
+					Space: target instanceof HTMLButtonElement && !target.closest(".moves, .controls") ? void 0 : toggleBest,
+					KeyE: () => setExplaining(!isExplaining),
+					Escape: variationStep === null ? void 0 : closeVariation
+				}[event.code];
+				if (action && selected) {
+					event.preventDefault();
+					event.stopImmediatePropagation();
+					panel.current?.focus();
+					action();
+					return;
+				}
 				const last = game.moves.length;
 				const current = selectedPly ?? 0;
 				const next = {
@@ -6054,20 +8845,41 @@
 		}, [
 			game,
 			selectedPly,
-			nextKey
+			selected,
+			nextKey,
+			variationStep,
+			isExplaining
 		]);
-		return a("div", {
+		return a$1("div", {
 			class: "panel",
 			role: "dialog",
 			"aria-label": "Pro-разбор партии",
 			tabIndex: -1,
 			ref: panel,
 			children: [
-				a("header", {
+				a$1("header", {
 					class: "header",
 					children: [
-						a("h2", { children: "Pro-разбор" }),
-						a("select", {
+						a$1("button", {
+							type: "button",
+							class: "coach-button",
+							"aria-expanded": isMenuOpen,
+							title: "Тренер и стиль речи",
+							onClick: () => setMenuOpen(!isMenuOpen),
+							children: [
+								a$1("img", {
+									src: coach.avatarDataUrl,
+									alt: ""
+								}),
+								coach.nameRu,
+								" ",
+								a$1("span", {
+									"aria-hidden": "true",
+									children: "▾"
+								})
+							]
+						}),
+						a$1("select", {
 							"aria-label": "Глубина анализа",
 							value: profile,
 							onChange: (event) => {
@@ -6075,7 +8887,7 @@
 								setProfile(value);
 								writeSetting("depthProfile", value);
 							},
-							children: Object.entries(PROFILES).map(([id, { labelRu, depth }]) => a("option", {
+							children: Object.entries(PROFILES).map(([id, { labelRu, depth }]) => a$1("option", {
 								value: id,
 								children: [
 									labelRu,
@@ -6085,7 +8897,20 @@
 								]
 							}, id))
 						}),
-						a("button", {
+						isSpeechSupported() && a$1("button", {
+							type: "button",
+							class: "icon-button",
+							"aria-label": "Озвучка",
+							title: "Озвучка комментариев",
+							"aria-pressed": voice,
+							onClick: () => {
+								if (voice) stopSpeaking();
+								setVoice(!voice);
+								writeSetting("voice", !voice);
+							},
+							children: voice ? "🔊" : "🔇"
+						}),
+						a$1("button", {
 							type: "button",
 							class: "icon-button",
 							"aria-label": "Закрыть",
@@ -6094,49 +8919,108 @@
 						})
 					]
 				}),
-				a(CoachCard, {
+				isMenuOpen && a$1(CoachMenu, {
+					coaches,
+					choice: {
+						...choice,
+						id: coach.id
+					},
+					onChange: (next) => {
+						setChoice(next);
+						saveChoice(next);
+					}
+				}),
+				a$1(CoachCard, {
+					coach,
 					move: selected,
 					clockSec: game?.moves[index]?.clockSec ?? null,
-					message: coachMessage(state, verdict)
+					text: coachText
 				}),
-				a("div", {
+				a$1("div", {
 					class: "row",
-					children: [a("button", {
+					children: [a$1("button", {
 						type: "button",
 						class: "button",
-						disabled: true,
-						title: "Появится на этапе 3",
+						"aria-pressed": variationStep !== null,
+						disabled: !selected,
+						title: "Пробел",
+						onClick: toggleBest,
 						children: "⭐ Лучший ход"
-					}), a("button", {
+					}), a$1("button", {
 						type: "button",
 						class: "button",
-						disabled: true,
-						title: "Появится на этапе 3",
+						"aria-pressed": isExplaining,
+						disabled: !selected,
+						title: "Клавиша E",
+						onClick: () => setExplaining(!isExplaining),
 						children: "💡 Пояснить ход"
 					})]
 				}),
-				a("div", {
+				variationStep !== null && a$1("div", {
+					class: "row variation",
+					children: [
+						a$1("button", {
+							type: "button",
+							class: "icon-button",
+							"aria-label": "Шаг варианта назад",
+							disabled: variationStep === 0,
+							onClick: () => {
+								setVariationPlaying(false);
+								setVariationStep(variationStep - 1);
+							},
+							children: "‹"
+						}),
+						a$1("button", {
+							type: "button",
+							class: "button",
+							onClick: () => {
+								if (variationStep >= lastStep) setVariationStep(0);
+								setVariationPlaying(!isVariationPlaying);
+							},
+							children: isVariationPlaying ? "❚❚ Пауза" : "▶ Показать вариант"
+						}),
+						a$1("button", {
+							type: "button",
+							class: "icon-button",
+							"aria-label": "Шаг варианта вперёд",
+							disabled: variationStep >= lastStep,
+							onClick: () => {
+								setVariationPlaying(false);
+								setVariationStep(variationStep + 1);
+							},
+							children: "›"
+						}),
+						a$1("button", {
+							type: "button",
+							class: "button",
+							title: "Escape",
+							onClick: closeVariation,
+							children: "↩ В партию"
+						})
+					]
+				}),
+				a$1("div", {
 					class: "scroll",
 					children: [
-						busy && a("section", {
+						busy && a$1("section", {
 							class: "card",
 							children: [
-								a("span", { children: [
+								a$1("span", { children: [
 									stage,
 									": ",
 									Math.round(state.progress * 100),
 									"%"
 								] }),
-								a("div", {
+								a$1("div", {
 									class: "progress",
 									role: "progressbar",
 									"aria-label": "Ход анализа",
 									"aria-valuemin": 0,
 									"aria-valuemax": 100,
 									"aria-valuenow": Math.round(state.progress * 100),
-									children: a("div", { style: { width: `${state.progress * 100}%` } })
+									children: a$1("div", { style: { width: `${state.progress * 100}%` } })
 								}),
-								a("button", {
+								a$1("button", {
 									type: "button",
 									class: "button",
 									onClick: () => session.stop(),
@@ -6144,78 +9028,51 @@
 								})
 							]
 						}),
-						(state.error ?? captureError) && a("section", {
+						(state.error ?? captureError) && a$1("section", {
 							class: "card error",
 							role: "alert",
-							children: a("p", { children: state.error ?? captureError })
+							children: a$1("p", { children: state.error ?? captureError })
 						}),
-						verdict.allowed && !busy && a("div", {
-							class: "row",
-							children: [
-								game && a("button", {
-									type: "button",
-									class: "button",
-									onClick: () => analyse(game),
-									children: "Пересчитать"
-								}),
-								a("button", {
-									type: "button",
-									class: "button",
-									onClick: analysePage,
-									children: "Партия со страницы"
-								}),
-								!manual && a("button", {
-									type: "button",
-									class: "button",
-									onClick: () => setManual(true),
-									children: "Вставить PGN"
-								})
-							]
+						isExplaining && explanation && selected && a$1(ExplainCard, {
+							explanation,
+							askAi: isLlmReady(keys.llm) ? () => askCoach(keys.llm, selected, explanation, choice.tone, elo) : null
 						}),
-						verdict.allowed && !busy && manual && a(ManualPgn, { onSubmit: (pgn) => {
-							try {
-								analyse(gameFromPgn(pgn));
-								return null;
-							} catch (error) {
-								return error.message;
-							}
-						} }),
-						a(ProMetricsCard, {
+						a$1(ProMetricsCard, {
 							move: selected,
-							elo: game ? playerElo(game, selected?.color ?? "w") : 0,
+							elo,
 							message: proMessage(state, selected !== null)
 						}),
-						game && a($, { children: [
-							a(MoveList, {
+						game && a$1($, { children: [
+							a$1(MoveList, {
 								moves: game.moves,
 								analysis: state.moves,
 								selectedPly,
 								onSelect: setSelectedPly
 							}),
-							state.accuracy && a("section", {
+							state.accuracy && a$1("section", {
 								class: "card",
 								"aria-label": "График партии",
 								children: [
-									state.opening?.nameRu && a("p", {
+									state.opening?.nameRu && a$1("p", {
 										class: "opening",
 										children: [
 											state.opening.nameRu,
 											" ",
-											a("span", {
+											a$1("span", {
 												class: "muted",
 												children: state.opening.eco
 											})
 										]
 									}),
-									a(EvalGraph, {
+									a$1(EvalGraph, {
 										moves: state.moves,
 										selectedPly,
 										onSelect: setSelectedPly
 									}),
-									a("div", {
+									a$1("div", {
 										class: "row key-moments",
 										children: [
-											a("button", {
+											a$1("button", {
 												type: "button",
 												class: "icon-button",
 												"aria-label": "Предыдущий ключевой момент",
@@ -6223,8 +9080,8 @@
 												onClick: () => setSelectedPly(previousKey),
 												children: "◀"
 											}),
-											a("span", { children: ["Ключевые моменты: ", keyPlies.length] }),
-											a("button", {
+											a$1("span", { children: ["Ключевые моменты: ", keyPlies.length] }),
+											a$1("button", {
 												type: "button",
 												class: "icon-button",
 												"aria-label": "Следующий ключевой момент",
@@ -6236,23 +9093,55 @@
 									})
 								]
 							}),
-							a(Summary, {
+							a$1(Summary, {
 								game,
 								moves: state.moves,
 								accuracy: state.accuracy,
 								ratings: state.ratings
 							})
 						] }),
-						a(Settings, {
-							token: lichessToken,
-							onSave: (token) => {
-								setLichessToken(token);
-								writeSetting("lichessToken", token);
+						verdict.allowed && !busy && a$1("div", {
+							class: "row",
+							children: [
+								game && a$1("button", {
+									type: "button",
+									class: "button",
+									onClick: () => analyse(game),
+									children: "Пересчитать"
+								}),
+								a$1("button", {
+									type: "button",
+									class: "button",
+									onClick: analysePage,
+									children: "Партия со страницы"
+								}),
+								!manual && a$1("button", {
+									type: "button",
+									class: "button",
+									onClick: () => setManual(true),
+									children: "Вставить PGN"
+								})
+							]
+						}),
+						verdict.allowed && !busy && manual && a$1(ManualPgn, { onSubmit: (pgn) => {
+							try {
+								analyse(gameFromPgn(pgn));
+								return null;
+							} catch (error) {
+								return error.message;
+							}
+						} }),
+						a$1(Settings, {
+							keys,
+							onSave: (next) => {
+								setKeys(next);
+								writeSetting("lichessToken", next.lichessToken);
+								writeSetting("llm", next.llm);
 							}
 						})
 					]
 				}),
-				game && a(MoveControls, {
+				game && a$1(MoveControls, {
 					ply: selectedPly,
 					lastPly: game.moves.length,
 					onSelect: setSelectedPly
@@ -6260,7 +9149,7 @@
 			]
 		});
 	}
-	var styles_default = ":host{all:initial}*{box-sizing:border-box}.panel,.launcher{--bg:#262421;--card:#312e2b;--line:#3f3c38;--text:#f1efec;--muted:#b3aea7;--accent:#81b64c;--pro:#a855f7;color:var(--text);font:14px/1.45 Segoe UI,system-ui,-apple-system,sans-serif}button,select,textarea{font:inherit;color:inherit}button{cursor:pointer}button:disabled{cursor:default}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.launcher{color:#fff;text-align:left;background:#45753c;border:0;border-radius:8px;align-items:center;gap:10px;width:100%;padding:8px 14px;font-size:16px;font-weight:700;display:flex}.launcher:hover{background:#518746}.launcher img{width:36px;height:36px}.panel{z-index:2147483000;background:var(--bg);border-left:1px solid var(--line);flex-direction:column;gap:12px;width:min(420px,100vw);padding:12px;display:flex;position:fixed;top:0;bottom:0;right:0}.scroll{scrollbar-width:thin;scrollbar-color:#5a5650 transparent;flex-direction:column;flex:1;gap:12px;min-height:0;margin-right:-12px;display:flex;overflow:hidden scroll}.scroll>*{flex:none;width:calc(min(420px,100vw) - 25px)}.panel:focus{outline:none}.header{align-items:center;gap:8px;display:flex}.header h2{flex:1;margin:0;font-size:17px}.header select,.icon-button,.button{border:1px solid var(--line);background:var(--card);border-radius:6px;min-height:34px}.header select{padding:0 6px}.icon-button{width:34px;font-size:18px;line-height:1}.button{padding:6px 12px;font-weight:600}.button:not(:disabled):hover,.icon-button:hover{border-color:var(--muted)}.button:disabled{color:var(--muted);border-style:dashed}.button.primary{color:#fff;background:#45753c;border-color:#45753c}.row{gap:8px;display:flex}.row>.button{flex:1}.coach{align-items:flex-end;gap:12px;display:flex}.coach img{flex:none;width:84px;height:84px}.bubble{color:#2b2926;background:#fff;border-radius:10px;flex:1;min-height:84px;padding:10px 12px;position:relative}.bubble:before{content:\"\";border:8px solid #0000;border-left:0;border-right-color:#fff;position:absolute;bottom:22px;left:-8px}.bubble p{margin:0}.bubble-head{align-items:center;gap:8px;margin-bottom:4px;font-weight:700;display:flex}.eval{color:#fff;font-variant-numeric:tabular-nums;background:#2b2926;border-radius:4px;margin-left:auto;padding:1px 8px}.card{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:10px 12px}h3{margin:0 0 6px;font-size:14px}.pro{border-color:#6d4a94}.pro h3{color:#c99bff}.muted{color:var(--muted);margin:0}.progress{background:var(--bg);border-radius:4px;height:8px;margin:8px 0;overflow:hidden}.progress>div{background:var(--accent);height:100%;transition:width .2s}.error{border-color:#fa412d}.error p{margin:0}.manual{gap:8px;display:grid}.manual textarea{border:1px solid var(--line);background:var(--bg);resize:vertical;border-radius:6px;width:100%;min-height:110px;padding:8px}.small{font-size:12px}.tiles{grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 10px;display:grid}.tiles>div{background:var(--bg);border-radius:6px;padding:6px 8px}.tiles dt{color:var(--muted);font-size:12px}.tiles dd{margin:0;font-size:18px;font-weight:700}.tiles small{color:var(--muted);font-size:11px;font-weight:400;display:block}.dot{border-radius:50%;width:9px;height:9px;margin-right:6px;display:inline-block}.bars{gap:5px;margin:0 0 8px;padding:0;list-style:none;display:grid}.bars li{grid-template-columns:58px 1fr 40px;align-items:center;gap:8px;display:grid}.bars .played .san{text-underline-offset:3px;font-weight:700;text-decoration:underline}.bars .bar{background:var(--bg);border-radius:4px;height:8px;overflow:hidden}.bars .bar>span{border-radius:0 4px 4px 0;min-width:3px;height:100%;display:block}.bars .value{color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}.opening{margin:0 0 8px;font-weight:600}.graph{cursor:crosshair;height:92px;position:relative}.graph svg{background:#4b4843;border-radius:4px;width:100%;height:100%;display:block}.graph .middle{stroke:#8b8780;stroke-width:1px;vector-effect:non-scaling-stroke}.graph .guide{stroke:#81b64c;stroke-width:2px;vector-effect:non-scaling-stroke}.graph .marker{border:1.5px solid var(--card);pointer-events:none;border-radius:50%;width:10px;height:10px;margin:-5px 0 0 -5px;position:absolute}.graph .tooltip{border:1px solid var(--line);background:var(--bg);white-space:nowrap;pointer-events:none;border-radius:6px;padding:3px 8px;font-size:12px;position:absolute;bottom:calc(100% + 4px)}.key-moments{align-items:center;margin-top:8px}.key-moments span{text-align:center;flex:1}.icon-button:disabled{color:#6b675f}.settings summary{cursor:pointer;font-weight:600}.settings form{margin-top:8px}.settings input{border:1px solid var(--line);background:var(--bg);width:100%;min-height:34px;color:inherit;font:inherit;border-radius:6px;padding:0 8px}table.summary{border-collapse:collapse;font-variant-numeric:tabular-nums;width:100%}.summary th,.summary td{text-align:center;padding:3px 4px;font-weight:600}.summary thead th{overflow-wrap:anywhere;width:36%}.summary tbody th{text-align:left;width:28%;font-weight:400}.summary .label{align-items:center;gap:8px;display:flex}.summary .accuracy td{font-size:20px;font-weight:700}.moves{scrollbar-width:thin;scrollbar-color:#5a5650 transparent;grid-template-columns:36px 1fr 1fr;gap:2px 4px;max-height:216px;margin:0;display:grid;overflow-y:auto}.moves .number{color:var(--muted);align-self:center}.move{text-align:left;background:0 0;border:0;border-radius:4px;align-items:center;gap:6px;min-height:30px;padding:2px 6px;font-weight:600;display:flex}.move:hover{background:#3d3a36}.move[aria-pressed=true]{background:#4b4843}.move .score{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:auto;font-size:12px;font-weight:400}.controls{grid-template-columns:repeat(5,1fr);gap:8px;display:grid}.controls button{background:#3d3a36;border:0;border-radius:6px;place-items:center;height:48px;display:grid}.controls button:not(:disabled):hover{background:#4b4843}.controls button:disabled{color:#6b675f;background:#2d2a27}.controls svg{width:26px;height:26px}.badge{flex:none;width:20px;height:20px}";
+	var styles_default = ":host{all:initial}*{box-sizing:border-box}.panel,.launcher{--bg:#262421;--card:#312e2b;--line:#3f3c38;--text:#f1efec;--muted:#b3aea7;--accent:#81b64c;--pro:#a855f7;color:var(--text);font:14px/1.45 Segoe UI,system-ui,-apple-system,sans-serif}button,select,textarea{font:inherit;color:inherit}button{cursor:pointer}button:disabled{cursor:default}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.launcher{color:#fff;text-align:left;background:#45753c;border:0;border-radius:8px;align-items:center;gap:10px;width:100%;padding:8px 14px;font-size:16px;font-weight:700;display:flex}.launcher:hover{background:#518746}.launcher img{width:36px;height:36px}.panel{z-index:2147483000;background:var(--bg);border-left:1px solid var(--line);flex-direction:column;gap:12px;width:min(420px,100vw);padding:12px;display:flex;position:fixed;top:0;bottom:0;right:0}.scroll{scrollbar-width:thin;scrollbar-color:#5a5650 transparent;flex-direction:column;flex:1;gap:12px;min-height:0;margin-right:-12px;display:flex;overflow:hidden scroll}.scroll>*{flex:none;width:calc(min(420px,100vw) - 25px)}.panel:focus{outline:none}.header{align-items:center;gap:8px;display:flex}.coach-button{background:0 0;border:1px solid #0000;border-radius:6px;align-items:center;gap:6px;min-height:34px;margin-right:auto;padding:2px 8px 2px 4px;font-size:16px;font-weight:700;display:flex}.coach-button:hover,.coach-button[aria-expanded=true]{border-color:var(--line);background:var(--card)}.coach-button img{object-fit:contain;width:28px;height:28px}.coach-menu .portraits{flex-wrap:wrap;gap:8px;display:flex}.portraits button{background:var(--bg);border:2px solid #0000;border-radius:8px;justify-items:center;gap:2px;width:78px;padding:6px;display:grid}.portraits button[aria-pressed=true]{border-color:var(--accent)}.portraits img{object-fit:contain;width:52px;height:52px}.coach-menu fieldset{border:0;gap:4px;margin:8px 0 0;padding:0;display:grid}.coach-menu legend{margin-bottom:4px;padding:0;font-weight:600}.coach-menu label{align-items:center;gap:8px;display:flex}.coach-menu input{accent-color:var(--accent)}.header select,.icon-button,.button{border:1px solid var(--line);background:var(--card);border-radius:6px;min-height:34px}.header select{padding:0 6px}.icon-button{width:34px;font-size:18px;line-height:1}.button{padding:6px 12px;font-weight:600}.button:not(:disabled):hover,.icon-button:hover{border-color:var(--muted)}.button:disabled{color:var(--muted);border-style:dashed}.button[aria-pressed=true],.icon-button[aria-pressed=true]{border-color:var(--accent);background:#3b4a2e}.variation .icon-button{flex:none}.variation .button{white-space:nowrap}.explain{gap:10px;display:grid}.explain h3{color:#b5d98a;margin:0 0 2px}.explain p{margin:0}.button.primary{color:#fff;background:#45753c;border-color:#45753c}.row{gap:8px;display:flex}.row>.button{flex:1}.coach{align-items:flex-end;gap:12px;display:flex}.coach img{flex:none;width:84px;height:84px}.bubble{color:#2b2926;background:#fff;border-radius:10px;flex:1;min-height:107px;padding:10px 12px;position:relative}.bubble:before{content:\"\";border:8px solid #0000;border-left:0;border-right-color:#fff;position:absolute;bottom:22px;left:-8px}.bubble p{margin:0}.bubble-head{align-items:center;gap:8px;margin-bottom:4px;font-weight:700;display:flex}.clock{color:#6b675f;font-variant-numeric:tabular-nums;margin-left:auto;font-size:12px;font-weight:400}.clock+.eval{margin-left:0}.eval{color:#fff;font-variant-numeric:tabular-nums;background:#2b2926;border-radius:4px;margin-left:auto;padding:1px 8px}.card{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:10px 12px}h3{margin:0 0 6px;font-size:14px}.pro{border-color:#6d4a94}.pro h3{color:#c99bff}.muted{color:var(--muted);margin:0}.progress{background:var(--bg);border-radius:4px;height:8px;margin:8px 0;overflow:hidden}.progress>div{background:var(--accent);height:100%;transition:width .2s}.error{border-color:#fa412d}.error p{margin:0}.manual{gap:8px;display:grid}.manual textarea{border:1px solid var(--line);background:var(--bg);resize:vertical;border-radius:6px;width:100%;min-height:110px;padding:8px}.small{font-size:12px}.tiles{grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 10px;display:grid}.tiles>div{background:var(--bg);border-radius:6px;padding:6px 8px}.tiles dt{color:var(--muted);font-size:12px}.tiles dd{margin:0;font-size:18px;font-weight:700}.tiles small{color:var(--muted);font-size:11px;font-weight:400;display:block}.dot{border-radius:50%;width:9px;height:9px;margin-right:6px;display:inline-block}.bars{gap:5px;margin:0 0 8px;padding:0;list-style:none;display:grid}.bars li{grid-template-columns:58px 1fr 40px;align-items:center;gap:8px;display:grid}.bars .played .san{text-underline-offset:3px;font-weight:700;text-decoration:underline}.bars .bar{background:var(--bg);border-radius:4px;height:8px;overflow:hidden}.bars .bar>span{border-radius:0 4px 4px 0;min-width:3px;height:100%;display:block}.bars .value{color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}.opening{margin:0 0 8px;font-weight:600}.graph{cursor:crosshair;height:92px;position:relative}.graph svg{background:#4b4843;border-radius:4px;width:100%;height:100%;display:block}.graph .middle{stroke:#8b8780;stroke-width:1px;vector-effect:non-scaling-stroke}.graph .guide{stroke:#81b64c;stroke-width:2px;vector-effect:non-scaling-stroke}.graph .marker{border:1.5px solid var(--card);pointer-events:none;border-radius:50%;width:10px;height:10px;margin:-5px 0 0 -5px;position:absolute}.graph .tooltip{border:1px solid var(--line);background:var(--bg);white-space:nowrap;pointer-events:none;border-radius:6px;padding:3px 8px;font-size:12px;position:absolute;bottom:calc(100% + 4px)}.key-moments{align-items:center;margin-top:8px}.key-moments span{text-align:center;flex:1}.icon-button:disabled{color:#6b675f}.settings summary{cursor:pointer;font-weight:600}.settings form{margin-top:8px}.settings input,.settings select{border:1px solid var(--line);background:var(--bg);width:100%;min-height:34px;color:inherit;font:inherit;border-radius:6px;padding:0 8px}table.summary{border-collapse:collapse;font-variant-numeric:tabular-nums;width:100%}.summary th,.summary td{text-align:center;padding:3px 4px;font-weight:600}.summary thead th{overflow-wrap:anywhere;width:36%}.summary tbody th{text-align:left;width:28%;font-weight:400}.summary .label{align-items:center;gap:8px;display:flex}.summary .accuracy td{font-size:20px;font-weight:700}.moves{scrollbar-width:thin;scrollbar-color:#5a5650 transparent;grid-template-columns:36px 1fr 1fr;gap:2px 4px;max-height:216px;margin:0;display:grid;overflow-y:auto}.moves .number{color:var(--muted);align-self:center}.move{text-align:left;background:0 0;border:0;border-radius:4px;align-items:center;gap:6px;min-height:30px;padding:2px 6px;font-weight:600;display:flex}.move:hover{background:#3d3a36}.move[aria-pressed=true]{background:#4b4843}.move .score{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:auto;font-size:12px;font-weight:400}.controls{grid-template-columns:repeat(5,1fr);gap:8px;display:grid}.controls button{background:#3d3a36;border:0;border-radius:6px;place-items:center;height:48px;display:grid}.controls button:not(:disabled):hover{background:#4b4843}.controls button:disabled{color:#6b675f;background:#2d2a27}.controls svg{width:26px;height:26px}.badge{flex:none;width:20px;height:20px}";
 	var POLL_MS = 1e3;
 	function createShadowHost() {
 		const host = document.createElement("div");
@@ -6282,6 +9171,16 @@
 	var launcher = createShadowHost();
 	var panel = createShadowHost();
 	panel.host.id = "chess-pro-coach-panel";
+	var layerHost = createShadowHost();
+	layerHost.host.id = "chess-pro-coach-board";
+	var boardLayer = new BoardLayer(layerHost.host, layerHost.root);
+	var HARVEST_EVERY = 4;
+	var harvested = [];
+	var tick = 0;
+	async function loadCoaches() {
+		harvested = await getCoaches().catch(() => []);
+		if (isOpen) renderPanel();
+	}
 	var isOpen = false;
 	var verdict = getVerdict();
 	var pageKey = "";
@@ -6290,13 +9189,15 @@
 		return page.game ? page.game.id : page.kind;
 	}
 	function renderPanel() {
-		J(isOpen ? a(ShadowPanel, {
+		J(isOpen ? a$1(ShadowPanel, {
 			session,
 			verdict,
 			capture: captureGame,
 			onShowPly: (game, ply) => {
 				if (game.source !== "pgn" && getVerdict().allowed) showPlyOnBoard(ply, game.moves.length);
 			},
+			harvested,
+			onScene: (scene) => boardLayer.show(getVerdict().allowed ? scene : null),
 			onClose: close
 		}, pageKey) : null, panel.root);
 	}
@@ -6313,20 +9214,27 @@
 	}
 	function update() {
 		verdict = pollFairPlay();
-		if (!verdict.allowed && session.running) session.stop(verdict.messageRu);
+		if (!verdict.allowed) {
+			session.stop(verdict.messageRu);
+			boardLayer.show(null);
+		}
 		const key = currentPageKey();
 		if (key !== pageKey) {
 			pageKey = key;
 			session.reset();
 		}
 		mountLauncher(launcher.host, verdict.allowed && !isOpen);
+		tick += 1;
+		if (tick % HARVEST_EVERY === 0) harvestCoaches().then((changed) => changed ? loadCoaches() : void 0);
 		if (isOpen) {
+			boardLayer.refresh();
 			if (!panel.host.isConnected) document.body.append(panel.host);
 			renderPanel();
 		}
 	}
-	J(a(LauncherButton, { onOpen: open }), launcher.root);
+	J(a$1(LauncherButton, { onOpen: open }), launcher.root);
 	update();
+	loadCoaches();
 	session.subscribe(() => {
 		if (session.state.status === "stopped") update();
 	});

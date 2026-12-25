@@ -1,0 +1,2 @@
+Набор фигур cburnett: Colin M.L. Burnett, GPLv2+.
+Источник: https://github.com/lichess-org/lila/tree/master/public/piece/cburnett
