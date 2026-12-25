@@ -12,12 +12,18 @@ interface MoveListProps {
 
 export function MoveList({ moves, analysis, selectedPly, onSelect }: MoveListProps) {
   const selected = useRef<HTMLButtonElement>(null);
+  const list = useRef<HTMLDivElement>(null);
+  // Прокручивается только сам список: scrollIntoView сдвинул бы и панель с Pro-метриками.
   useEffect(() => {
-    selected.current?.scrollIntoView({ block: 'nearest' });
+    const row = selected.current;
+    const box = list.current;
+    if (!row || !box) return;
+    const offset = row.getBoundingClientRect().top - box.getBoundingClientRect().top;
+    box.scrollTop += offset - (box.clientHeight - row.clientHeight) / 2;
   }, [selectedPly]);
 
   return (
-    <div class="moves card" role="group" aria-label="Ходы партии">
+    <div class="moves card" role="group" aria-label="Ходы партии" ref={list}>
       {moves.flatMap((move, i) => {
         const result = analysis[i];
         const isSelected = move.ply === selectedPly;

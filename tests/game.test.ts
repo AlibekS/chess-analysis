@@ -1,7 +1,7 @@
 import { Chess } from 'chess.js';
 import { describe, expect, it } from 'vitest';
 import { parseCallback } from '../src/adapters/chesscomApi';
-import { gameFromMoveList } from '../src/adapters/chesscomDom';
+import { gameFromMoveList, showPlyOnBoard } from '../src/adapters/chesscomDom';
 import { gameFromMoves, gameFromPgn, UnsupportedVariantError } from '../src/core/game';
 import { decodeTcn } from '../src/core/tcn';
 
@@ -125,6 +125,17 @@ describe('список ходов на странице', () => {
 
     document.body.innerHTML = page(false);
     expect(gameFromMoveList(document)!.white.name).toBe('Нижний');
+  });
+  it('показывает ход на доске нажатием в списке страницы, но только в той же партии', () => {
+    document.body.innerHTML = page(false);
+    const clicked: string[] = [];
+    document.querySelector('wc-simple-move-list')!.addEventListener('click', (event) => {
+      clicked.push((event.target as Element).closest('.main-line-ply')!.textContent!.trim());
+    });
+    expect(showPlyOnBoard(2, 7)).toBe(true);
+    expect(clicked).toEqual(['e5']);
+    expect(showPlyOnBoard(2, 40)).toBe(false);
+    expect(clicked).toHaveLength(1);
   });
   it('без списка ходов возвращает null', () => {
     document.body.innerHTML = '<p>пусто</p>';

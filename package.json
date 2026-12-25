@@ -1,6 +1,6 @@
 {
   "name": "chess-pro-coach",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Личный Pro-анализатор шахматных партий: Stockfish 19, Maia и тренер Дэвид на русском",
   "type": "module",

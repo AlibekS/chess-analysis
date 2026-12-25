@@ -85,13 +85,17 @@ button:disabled {
   display: flex;
   flex-direction: column;
   gap: 12px;
+  /* Полоса прокрутки занимает поле панели, а не ширину карточек. */
   margin-right: -12px;
-  padding-right: 12px;
-  overflow-y: auto;
+  overflow: hidden scroll;
+  scrollbar-width: thin;
+  scrollbar-color: #5a5650 transparent;
 }
 
 .scroll > * {
   flex: none;
+  /* Ширина панели без полей и рамки: одинакова при любой толщине полосы прокрутки. */
+  width: calc(min(420px, 100vw) - 25px);
 }
 
 .panel:focus {
@@ -485,6 +489,10 @@ table.summary {
   grid-template-columns: 36px 1fr 1fr;
   gap: 2px 4px;
   margin: 0;
+  max-height: 216px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: #5a5650 transparent;
 }
 
 .moves .number {
@@ -519,6 +527,35 @@ table.summary {
   font-weight: 400;
   font-size: 12px;
   font-variant-numeric: tabular-nums;
+}
+
+.controls {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 8px;
+}
+
+.controls button {
+  display: grid;
+  place-items: center;
+  height: 48px;
+  border: 0;
+  border-radius: 6px;
+  background: #3d3a36;
+}
+
+.controls button:not(:disabled):hover {
+  background: #4b4843;
+}
+
+.controls button:disabled {
+  background: #2d2a27;
+  color: #6b675f;
+}
+
+.controls svg {
+  width: 26px;
+  height: 26px;
 }
 
 .badge {

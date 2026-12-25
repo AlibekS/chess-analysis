@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Pro Coach (SF19 + Maia + David RU)
 // @namespace    https://github.com/AlibekS/chess-analysis
-// @version      0.2.0
+// @version      0.2.1
 // @description  Личный Pro-анализатор шахматных партий: Stockfish 19, Maia и тренер Дэвид на русском
 // @downloadURL  https://raw.githubusercontent.com/AlibekS/chess-analysis/main/dist/chess-pro-coach.user.js
 // @updateURL    https://raw.githubusercontent.com/AlibekS/chess-analysis/main/dist/chess-pro-coach.user.js
@@ -3778,6 +3778,33 @@
 		}
 		return null;
 	}
+	function showPlyOnBoard(ply, totalPlies) {
+		for (const list of document.querySelectorAll(SELECTORS.moveList)) {
+			const nodes = list.querySelectorAll(SELECTORS.moveNode);
+			if (nodes.length !== totalPlies) continue;
+			const node = nodes[ply - 1];
+			const target = node.querySelector(SELECTORS.moveText) ?? node;
+			const init = {
+				bubbles: true,
+				cancelable: true,
+				composed: true,
+				button: 0
+			};
+			target.dispatchEvent(new PointerEvent("pointerdown", {
+				...init,
+				isPrimary: true
+			}));
+			target.dispatchEvent(new MouseEvent("mousedown", init));
+			target.dispatchEvent(new PointerEvent("pointerup", {
+				...init,
+				isPrimary: true
+			}));
+			target.dispatchEvent(new MouseEvent("mouseup", init));
+			target.dispatchEvent(new MouseEvent("click", init));
+			return true;
+		}
+		return false;
+	}
 	var LAUNCHER_ID = "chess-pro-coach-launcher";
 	function mountLauncher(host, visible) {
 		if (!visible) {
@@ -5572,15 +5599,81 @@
 			]
 		});
 	}
+	var AUTOPLAY_MS = 1e3;
+	var ICONS = {
+		first: "M6 5h2.4v14H6zM18.5 6.7L16.8 5l-7 7 7 7 1.7-1.7L13.2 12z",
+		previous: "M15.7 6.7L14 5l-7 7 7 7 1.7-1.7L10.4 12z",
+		play: "M7 4.5l12.5 7.5L7 19.5z",
+		pause: "M6.5 5h4v14h-4zM13.5 5h4v14h-4z",
+		next: "M8.3 6.7L10 5l7 7-7 7-1.7-1.7 5.3-5.3z",
+		last: "M15.6 5H18v14h-2.4zM5.5 6.7L7.2 5l7 7-7 7-1.7-1.7 5.3-5.3z"
+	};
+	function MoveControls({ ply, lastPly, onSelect }) {
+		const [playing, setPlaying] = s(false);
+		const current = ply ?? 0;
+		const atEnd = current >= lastPly;
+		y(() => {
+			if (!playing) return void 0;
+			if (atEnd) {
+				setPlaying(false);
+				return;
+			}
+			const timer = setTimeout(() => onSelect(current + 1), AUTOPLAY_MS);
+			return () => clearTimeout(timer);
+		}, [
+			playing,
+			current,
+			atEnd
+		]);
+		const button = (icon, label, disabled, action) => a("button", {
+			type: "button",
+			"aria-label": label,
+			title: label,
+			disabled,
+			onClick: action,
+			children: a("svg", {
+				viewBox: "0 0 24 24",
+				"aria-hidden": "true",
+				children: a("path", {
+					d: ICONS[icon],
+					fill: "currentColor"
+				})
+			})
+		});
+		const go = (target) => () => {
+			setPlaying(false);
+			onSelect(target);
+		};
+		return a("nav", {
+			class: "controls",
+			"aria-label": "Листание партии",
+			children: [
+				button("first", "К первому ходу", current <= 1, go(1)),
+				button("previous", "Предыдущий ход", current <= 1, go(current - 1)),
+				playing ? button("pause", "Пауза", false, () => setPlaying(false)) : button("play", "Просмотр партии", false, () => {
+					if (atEnd || current === 0) onSelect(1);
+					setPlaying(true);
+				}),
+				button("next", "Следующий ход", atEnd, go(current + 1)),
+				button("last", "К последнему ходу", atEnd, go(lastPly))
+			]
+		});
+	}
 	function MoveList({ moves, analysis, selectedPly, onSelect }) {
 		const selected = _(null);
+		const list = _(null);
 		y(() => {
-			selected.current?.scrollIntoView({ block: "nearest" });
+			const row = selected.current;
+			const box = list.current;
+			if (!row || !box) return;
+			const offset = row.getBoundingClientRect().top - box.getBoundingClientRect().top;
+			box.scrollTop += offset - (box.clientHeight - row.clientHeight) / 2;
 		}, [selectedPly]);
 		return a("div", {
 			class: "moves card",
 			role: "group",
 			"aria-label": "Ходы партии",
+			ref: list,
 			children: moves.flatMap((move, i) => {
 				const result = analysis[i];
 				const isSelected = move.ply === selectedPly;
@@ -5867,7 +5960,7 @@
 			case "analyzing": return "Проверяю партию ход за ходом. Готовые ходы уже можно открывать.";
 			case "loading-maia": return "Ходы проверены. Загружаю модель, которая играет как человек: это нужно один раз.";
 			case "pro": return "Смотрю, что сыграли бы любители и где легко ошибиться.";
-			case "done": return "Разбор готов. Выберите ход в списке или листайте стрелками ← и →.";
+			case "done": return "Разбор готов. Выберите ход в списке или листайте кнопками внизу.";
 			case "stopped": return "Разбор остановлен. Посчитанные ходы остались в списке.";
 			case "error": return "Разбор не удался. Причина указана ниже.";
 			default: return "Вставьте PGN, и я разберу партию.";
@@ -5885,7 +5978,7 @@
 		if (state.status !== "done") return "Посчитаются вместе с разбором партии.";
 		return isMoveSelected ? "Для этого хода метрик нет." : "Выберите ход, чтобы увидеть метрики.";
 	}
-	function ShadowPanel({ session, verdict, capture, onClose }) {
+	function ShadowPanel({ session, verdict, capture, onShowPly, onClose }) {
 		const [state, setState] = s(session.state);
 		const [profile, setProfile] = s(() => {
 			const saved = readSetting("depthProfile", "standard");
@@ -5934,29 +6027,41 @@
 		const keyPlies = state.moves.flatMap((move) => move?.isKeyMoment ? [move.ply] : []);
 		const previousKey = keyPlies.findLast((ply) => ply < (selectedPly ?? 0));
 		const nextKey = keyPlies.find((ply) => ply > (selectedPly ?? 0));
-		const onKeyDown = (event) => {
-			const target = event.target;
-			if (!game || target.matches("textarea, select, input")) return;
-			const last = game.moves.length;
-			const current = selectedPly ?? 0;
-			const next = {
-				ArrowLeft: Math.max(1, current - 1),
-				ArrowRight: Math.min(last, current + 1),
-				ArrowUp: 1,
-				ArrowDown: last,
-				KeyK: nextKey
-			}[event.code];
-			if (next === void 0) return;
-			event.preventDefault();
-			setSelectedPly(next);
-		};
+		y(() => {
+			if (game && selectedPly !== null) onShowPly(game, selectedPly);
+		}, [game, selectedPly]);
+		y(() => {
+			const onKeyDown = (event) => {
+				const target = event.composedPath()[0];
+				const typing = target instanceof HTMLElement && (target.isContentEditable || target.matches("textarea, select, input"));
+				if (!game || typing || event.ctrlKey || event.altKey || event.metaKey) return;
+				const last = game.moves.length;
+				const current = selectedPly ?? 0;
+				const next = {
+					ArrowLeft: Math.max(1, current - 1),
+					ArrowRight: Math.min(last, current + 1),
+					ArrowUp: 1,
+					ArrowDown: last,
+					KeyK: nextKey
+				}[event.code];
+				if (next === void 0) return;
+				event.preventDefault();
+				event.stopImmediatePropagation();
+				setSelectedPly(next);
+			};
+			window.addEventListener("keydown", onKeyDown, true);
+			return () => window.removeEventListener("keydown", onKeyDown, true);
+		}, [
+			game,
+			selectedPly,
+			nextKey
+		]);
 		return a("div", {
 			class: "panel",
 			role: "dialog",
 			"aria-label": "Pro-разбор партии",
 			tabIndex: -1,
 			ref: panel,
-			onKeyDown,
 			children: [
 				a("header", {
 					class: "header",
@@ -6081,6 +6186,12 @@
 							message: proMessage(state, selected !== null)
 						}),
 						game && a($, { children: [
+							a(MoveList, {
+								moves: game.moves,
+								analysis: state.moves,
+								selectedPly,
+								onSelect: setSelectedPly
+							}),
 							state.accuracy && a("section", {
 								class: "card",
 								"aria-label": "График партии",
@@ -6130,12 +6241,6 @@
 								moves: state.moves,
 								accuracy: state.accuracy,
 								ratings: state.ratings
-							}),
-							a(MoveList, {
-								moves: game.moves,
-								analysis: state.moves,
-								selectedPly,
-								onSelect: setSelectedPly
 							})
 						] }),
 						a(Settings, {
@@ -6146,11 +6251,16 @@
 							}
 						})
 					]
+				}),
+				game && a(MoveControls, {
+					ply: selectedPly,
+					lastPly: game.moves.length,
+					onSelect: setSelectedPly
 				})
 			]
 		});
 	}
-	var styles_default = ":host{all:initial}*{box-sizing:border-box}.panel,.launcher{--bg:#262421;--card:#312e2b;--line:#3f3c38;--text:#f1efec;--muted:#b3aea7;--accent:#81b64c;--pro:#a855f7;color:var(--text);font:14px/1.45 Segoe UI,system-ui,-apple-system,sans-serif}button,select,textarea{font:inherit;color:inherit}button{cursor:pointer}button:disabled{cursor:default}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.launcher{color:#fff;text-align:left;background:#45753c;border:0;border-radius:8px;align-items:center;gap:10px;width:100%;padding:8px 14px;font-size:16px;font-weight:700;display:flex}.launcher:hover{background:#518746}.launcher img{width:36px;height:36px}.panel{z-index:2147483000;background:var(--bg);border-left:1px solid var(--line);flex-direction:column;gap:12px;width:min(420px,100vw);padding:12px;display:flex;position:fixed;top:0;bottom:0;right:0}.scroll{flex-direction:column;flex:1;gap:12px;min-height:0;margin-right:-12px;padding-right:12px;display:flex;overflow-y:auto}.scroll>*{flex:none}.panel:focus{outline:none}.header{align-items:center;gap:8px;display:flex}.header h2{flex:1;margin:0;font-size:17px}.header select,.icon-button,.button{border:1px solid var(--line);background:var(--card);border-radius:6px;min-height:34px}.header select{padding:0 6px}.icon-button{width:34px;font-size:18px;line-height:1}.button{padding:6px 12px;font-weight:600}.button:not(:disabled):hover,.icon-button:hover{border-color:var(--muted)}.button:disabled{color:var(--muted);border-style:dashed}.button.primary{color:#fff;background:#45753c;border-color:#45753c}.row{gap:8px;display:flex}.row>.button{flex:1}.coach{align-items:flex-end;gap:12px;display:flex}.coach img{flex:none;width:84px;height:84px}.bubble{color:#2b2926;background:#fff;border-radius:10px;flex:1;min-height:84px;padding:10px 12px;position:relative}.bubble:before{content:\"\";border:8px solid #0000;border-left:0;border-right-color:#fff;position:absolute;bottom:22px;left:-8px}.bubble p{margin:0}.bubble-head{align-items:center;gap:8px;margin-bottom:4px;font-weight:700;display:flex}.eval{color:#fff;font-variant-numeric:tabular-nums;background:#2b2926;border-radius:4px;margin-left:auto;padding:1px 8px}.card{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:10px 12px}h3{margin:0 0 6px;font-size:14px}.pro{border-color:#6d4a94}.pro h3{color:#c99bff}.muted{color:var(--muted);margin:0}.progress{background:var(--bg);border-radius:4px;height:8px;margin:8px 0;overflow:hidden}.progress>div{background:var(--accent);height:100%;transition:width .2s}.error{border-color:#fa412d}.error p{margin:0}.manual{gap:8px;display:grid}.manual textarea{border:1px solid var(--line);background:var(--bg);resize:vertical;border-radius:6px;width:100%;min-height:110px;padding:8px}.small{font-size:12px}.tiles{grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 10px;display:grid}.tiles>div{background:var(--bg);border-radius:6px;padding:6px 8px}.tiles dt{color:var(--muted);font-size:12px}.tiles dd{margin:0;font-size:18px;font-weight:700}.tiles small{color:var(--muted);font-size:11px;font-weight:400;display:block}.dot{border-radius:50%;width:9px;height:9px;margin-right:6px;display:inline-block}.bars{gap:5px;margin:0 0 8px;padding:0;list-style:none;display:grid}.bars li{grid-template-columns:58px 1fr 40px;align-items:center;gap:8px;display:grid}.bars .played .san{text-underline-offset:3px;font-weight:700;text-decoration:underline}.bars .bar{background:var(--bg);border-radius:4px;height:8px;overflow:hidden}.bars .bar>span{border-radius:0 4px 4px 0;min-width:3px;height:100%;display:block}.bars .value{color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}.opening{margin:0 0 8px;font-weight:600}.graph{cursor:crosshair;height:92px;position:relative}.graph svg{background:#4b4843;border-radius:4px;width:100%;height:100%;display:block}.graph .middle{stroke:#8b8780;stroke-width:1px;vector-effect:non-scaling-stroke}.graph .guide{stroke:#81b64c;stroke-width:2px;vector-effect:non-scaling-stroke}.graph .marker{border:1.5px solid var(--card);pointer-events:none;border-radius:50%;width:10px;height:10px;margin:-5px 0 0 -5px;position:absolute}.graph .tooltip{border:1px solid var(--line);background:var(--bg);white-space:nowrap;pointer-events:none;border-radius:6px;padding:3px 8px;font-size:12px;position:absolute;bottom:calc(100% + 4px)}.key-moments{align-items:center;margin-top:8px}.key-moments span{text-align:center;flex:1}.icon-button:disabled{color:#6b675f}.settings summary{cursor:pointer;font-weight:600}.settings form{margin-top:8px}.settings input{border:1px solid var(--line);background:var(--bg);width:100%;min-height:34px;color:inherit;font:inherit;border-radius:6px;padding:0 8px}table.summary{border-collapse:collapse;font-variant-numeric:tabular-nums;width:100%}.summary th,.summary td{text-align:center;padding:3px 4px;font-weight:600}.summary thead th{overflow-wrap:anywhere;width:36%}.summary tbody th{text-align:left;width:28%;font-weight:400}.summary .label{align-items:center;gap:8px;display:flex}.summary .accuracy td{font-size:20px;font-weight:700}.moves{grid-template-columns:36px 1fr 1fr;gap:2px 4px;margin:0;display:grid}.moves .number{color:var(--muted);align-self:center}.move{text-align:left;background:0 0;border:0;border-radius:4px;align-items:center;gap:6px;min-height:30px;padding:2px 6px;font-weight:600;display:flex}.move:hover{background:#3d3a36}.move[aria-pressed=true]{background:#4b4843}.move .score{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:auto;font-size:12px;font-weight:400}.badge{flex:none;width:20px;height:20px}";
+	var styles_default = ":host{all:initial}*{box-sizing:border-box}.panel,.launcher{--bg:#262421;--card:#312e2b;--line:#3f3c38;--text:#f1efec;--muted:#b3aea7;--accent:#81b64c;--pro:#a855f7;color:var(--text);font:14px/1.45 Segoe UI,system-ui,-apple-system,sans-serif}button,select,textarea{font:inherit;color:inherit}button{cursor:pointer}button:disabled{cursor:default}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.launcher{color:#fff;text-align:left;background:#45753c;border:0;border-radius:8px;align-items:center;gap:10px;width:100%;padding:8px 14px;font-size:16px;font-weight:700;display:flex}.launcher:hover{background:#518746}.launcher img{width:36px;height:36px}.panel{z-index:2147483000;background:var(--bg);border-left:1px solid var(--line);flex-direction:column;gap:12px;width:min(420px,100vw);padding:12px;display:flex;position:fixed;top:0;bottom:0;right:0}.scroll{scrollbar-width:thin;scrollbar-color:#5a5650 transparent;flex-direction:column;flex:1;gap:12px;min-height:0;margin-right:-12px;display:flex;overflow:hidden scroll}.scroll>*{flex:none;width:calc(min(420px,100vw) - 25px)}.panel:focus{outline:none}.header{align-items:center;gap:8px;display:flex}.header h2{flex:1;margin:0;font-size:17px}.header select,.icon-button,.button{border:1px solid var(--line);background:var(--card);border-radius:6px;min-height:34px}.header select{padding:0 6px}.icon-button{width:34px;font-size:18px;line-height:1}.button{padding:6px 12px;font-weight:600}.button:not(:disabled):hover,.icon-button:hover{border-color:var(--muted)}.button:disabled{color:var(--muted);border-style:dashed}.button.primary{color:#fff;background:#45753c;border-color:#45753c}.row{gap:8px;display:flex}.row>.button{flex:1}.coach{align-items:flex-end;gap:12px;display:flex}.coach img{flex:none;width:84px;height:84px}.bubble{color:#2b2926;background:#fff;border-radius:10px;flex:1;min-height:84px;padding:10px 12px;position:relative}.bubble:before{content:\"\";border:8px solid #0000;border-left:0;border-right-color:#fff;position:absolute;bottom:22px;left:-8px}.bubble p{margin:0}.bubble-head{align-items:center;gap:8px;margin-bottom:4px;font-weight:700;display:flex}.eval{color:#fff;font-variant-numeric:tabular-nums;background:#2b2926;border-radius:4px;margin-left:auto;padding:1px 8px}.card{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:10px 12px}h3{margin:0 0 6px;font-size:14px}.pro{border-color:#6d4a94}.pro h3{color:#c99bff}.muted{color:var(--muted);margin:0}.progress{background:var(--bg);border-radius:4px;height:8px;margin:8px 0;overflow:hidden}.progress>div{background:var(--accent);height:100%;transition:width .2s}.error{border-color:#fa412d}.error p{margin:0}.manual{gap:8px;display:grid}.manual textarea{border:1px solid var(--line);background:var(--bg);resize:vertical;border-radius:6px;width:100%;min-height:110px;padding:8px}.small{font-size:12px}.tiles{grid-template-columns:repeat(3,1fr);gap:8px;margin:0 0 10px;display:grid}.tiles>div{background:var(--bg);border-radius:6px;padding:6px 8px}.tiles dt{color:var(--muted);font-size:12px}.tiles dd{margin:0;font-size:18px;font-weight:700}.tiles small{color:var(--muted);font-size:11px;font-weight:400;display:block}.dot{border-radius:50%;width:9px;height:9px;margin-right:6px;display:inline-block}.bars{gap:5px;margin:0 0 8px;padding:0;list-style:none;display:grid}.bars li{grid-template-columns:58px 1fr 40px;align-items:center;gap:8px;display:grid}.bars .played .san{text-underline-offset:3px;font-weight:700;text-decoration:underline}.bars .bar{background:var(--bg);border-radius:4px;height:8px;overflow:hidden}.bars .bar>span{border-radius:0 4px 4px 0;min-width:3px;height:100%;display:block}.bars .value{color:var(--muted);text-align:right;font-variant-numeric:tabular-nums}.opening{margin:0 0 8px;font-weight:600}.graph{cursor:crosshair;height:92px;position:relative}.graph svg{background:#4b4843;border-radius:4px;width:100%;height:100%;display:block}.graph .middle{stroke:#8b8780;stroke-width:1px;vector-effect:non-scaling-stroke}.graph .guide{stroke:#81b64c;stroke-width:2px;vector-effect:non-scaling-stroke}.graph .marker{border:1.5px solid var(--card);pointer-events:none;border-radius:50%;width:10px;height:10px;margin:-5px 0 0 -5px;position:absolute}.graph .tooltip{border:1px solid var(--line);background:var(--bg);white-space:nowrap;pointer-events:none;border-radius:6px;padding:3px 8px;font-size:12px;position:absolute;bottom:calc(100% + 4px)}.key-moments{align-items:center;margin-top:8px}.key-moments span{text-align:center;flex:1}.icon-button:disabled{color:#6b675f}.settings summary{cursor:pointer;font-weight:600}.settings form{margin-top:8px}.settings input{border:1px solid var(--line);background:var(--bg);width:100%;min-height:34px;color:inherit;font:inherit;border-radius:6px;padding:0 8px}table.summary{border-collapse:collapse;font-variant-numeric:tabular-nums;width:100%}.summary th,.summary td{text-align:center;padding:3px 4px;font-weight:600}.summary thead th{overflow-wrap:anywhere;width:36%}.summary tbody th{text-align:left;width:28%;font-weight:400}.summary .label{align-items:center;gap:8px;display:flex}.summary .accuracy td{font-size:20px;font-weight:700}.moves{scrollbar-width:thin;scrollbar-color:#5a5650 transparent;grid-template-columns:36px 1fr 1fr;gap:2px 4px;max-height:216px;margin:0;display:grid;overflow-y:auto}.moves .number{color:var(--muted);align-self:center}.move{text-align:left;background:0 0;border:0;border-radius:4px;align-items:center;gap:6px;min-height:30px;padding:2px 6px;font-weight:600;display:flex}.move:hover{background:#3d3a36}.move[aria-pressed=true]{background:#4b4843}.move .score{color:var(--muted);font-variant-numeric:tabular-nums;margin-left:auto;font-size:12px;font-weight:400}.controls{grid-template-columns:repeat(5,1fr);gap:8px;display:grid}.controls button{background:#3d3a36;border:0;border-radius:6px;place-items:center;height:48px;display:grid}.controls button:not(:disabled):hover{background:#4b4843}.controls button:disabled{color:#6b675f;background:#2d2a27}.controls svg{width:26px;height:26px}.badge{flex:none;width:20px;height:20px}";
 	var POLL_MS = 1e3;
 	function createShadowHost() {
 		const host = document.createElement("div");
@@ -6184,6 +6294,9 @@
 			session,
 			verdict,
 			capture: captureGame,
+			onShowPly: (game, ply) => {
+				if (game.source !== "pgn" && getVerdict().allowed) showPlyOnBoard(ply, game.moves.length);
+			},
 			onClose: close
 		}, pageKey) : null, panel.root);
 	}

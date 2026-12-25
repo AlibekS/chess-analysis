@@ -110,6 +110,27 @@ export function captureGame(): GameRecord | null {
   return null;
 }
 
+/**
+ * Показывает ход на доске Chess.com: нажимает его в собственном списке ходов страницы.
+ * Если список не найден или в нём другая партия, доска остаётся как была.
+ */
+export function showPlyOnBoard(ply: number, totalPlies: number): boolean {
+  for (const list of document.querySelectorAll(SELECTORS.moveList)) {
+    const nodes = list.querySelectorAll(SELECTORS.moveNode);
+    if (nodes.length !== totalPlies) continue;
+    const node = nodes[ply - 1]!;
+    const target = node.querySelector(SELECTORS.moveText) ?? node;
+    const init = { bubbles: true, cancelable: true, composed: true, button: 0 };
+    target.dispatchEvent(new PointerEvent('pointerdown', { ...init, isPrimary: true }));
+    target.dispatchEvent(new MouseEvent('mousedown', init));
+    target.dispatchEvent(new PointerEvent('pointerup', { ...init, isPrimary: true }));
+    target.dispatchEvent(new MouseEvent('mouseup', init));
+    target.dispatchEvent(new MouseEvent('click', init));
+    return true;
+  }
+  return false;
+}
+
 const LAUNCHER_ID = 'chess-pro-coach-launcher';
 
 /**

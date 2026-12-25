@@ -1,5 +1,5 @@
 import { render } from 'preact';
-import { captureGame, mountLauncher } from './adapters/chesscomDom';
+import { captureGame, mountLauncher, showPlyOnBoard } from './adapters/chesscomDom';
 import { parsePage } from './adapters/chesscomPage';
 import { getVerdict, pollFairPlay, releaseActiveMark } from './adapters/fairPlayGuard';
 import { AnalysisSession } from './core/session';
@@ -45,6 +45,10 @@ function renderPanel(): void {
         session={session}
         verdict={verdict}
         capture={captureGame}
+        onShowPly={(game, ply) => {
+          // Вставленной вручную партии на доске страницы нет.
+          if (game.source !== 'pgn' && getVerdict().allowed) showPlyOnBoard(ply, game.moves.length);
+        }}
         onClose={close}
       />
     ) : null,

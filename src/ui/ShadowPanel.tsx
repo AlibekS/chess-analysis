@@ -8,6 +8,7 @@ import type { DepthProfile, GameRecord } from '../core/types';
 import { CoachCard, davidPortrait } from './CoachCard';
 import { playerElo } from '../core/proAnalyzer';
 import { EvalGraph } from './EvalGraph';
+import { MoveControls } from './MoveControls';
 import { MoveList } from './MoveList';
 import { ProMetricsCard } from './ProMetricsCard';
 import { Settings } from './Settings';
@@ -61,7 +62,7 @@ function coachMessage(state: SessionState, verdict: Verdict): string {
     case 'pro':
       return 'Смотрю, что сыграли бы любители и где легко ошибиться.';
     case 'done':
-      return 'Разбор готов. Выберите ход в списке или листайте стрелками ← и →.';
+      return 'Разбор готов. Выберите ход в списке или листайте кнопками внизу.';
     case 'stopped':
       return 'Разбор остановлен. Посчитанные ходы остались в списке.';
     case 'error':
@@ -89,10 +90,12 @@ export interface ShadowPanelProps {
   session: AnalysisSession;
   verdict: Verdict;
   capture: () => GameRecord | null;
+  /** Показать ход на доске страницы. */
+  onShowPly: (game: GameRecord, ply: number) => void;
   onClose: () => void;
 }
 
-export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelProps) {
+export function ShadowPanel({ session, verdict, capture, onShowPly, onClose }: ShadowPanelProps) {
   const [state, setState] = useState(session.state);
   const [profile, setProfile] = useState<DepthProfile>(() => {
     const saved = readSetting<string>('depthProfile', 'standard');
@@ -143,23 +146,37 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
   const previousKey = keyPlies.findLast((ply) => ply < (selectedPly ?? 0));
   const nextKey = keyPlies.find((ply) => ply > (selectedPly ?? 0));
 
-  const onKeyDown = (event: KeyboardEvent) => {
-    const target = event.target as HTMLElement;
-    if (!game || target.matches('textarea, select, input')) return;
-    const last = game.moves.length;
-    const current = selectedPly ?? 0;
-    const next = {
-      ArrowLeft: Math.max(1, current - 1),
-      ArrowRight: Math.min(last, current + 1),
-      ArrowUp: 1,
-      ArrowDown: last,
-      // По расположению клавиши, чтобы работало и в русской раскладке.
-      KeyK: nextKey,
-    }[event.code];
-    if (next === undefined) return;
-    event.preventDefault();
-    setSelectedPly(next);
-  };
+  useEffect(() => {
+    if (game && selectedPly !== null) onShowPly(game, selectedPly);
+  }, [game, selectedPly]);
+
+  // Стрелки работают на всей странице, пока открыт разбор: щёлкать по панели не нужно.
+  // Перехват на фазе погружения не даёт Chess.com сделать по тому же нажатию второй шаг.
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      const target = event.composedPath()[0];
+      const typing =
+        target instanceof HTMLElement &&
+        (target.isContentEditable || target.matches('textarea, select, input'));
+      if (!game || typing || event.ctrlKey || event.altKey || event.metaKey) return;
+      const last = game.moves.length;
+      const current = selectedPly ?? 0;
+      const next = {
+        ArrowLeft: Math.max(1, current - 1),
+        ArrowRight: Math.min(last, current + 1),
+        ArrowUp: 1,
+        ArrowDown: last,
+        // По расположению клавиши, чтобы работало и в русской раскладке.
+        KeyK: nextKey,
+      }[event.code];
+      if (next === undefined) return;
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      setSelectedPly(next);
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [game, selectedPly, nextKey]);
 
   return (
     <div
@@ -168,7 +185,6 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
       aria-label="Pro-разбор партии"
       tabIndex={-1}
       ref={panel}
-      onKeyDown={onKeyDown}
     >
       <header class="header">
         <h2>Pro-разбор</h2>
@@ -271,6 +287,12 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
 
         {game && (
           <>
+            <MoveList
+              moves={game.moves}
+              analysis={state.moves}
+              selectedPly={selectedPly}
+              onSelect={setSelectedPly}
+            />
             {state.accuracy && (
               <section class="card" aria-label="График партии">
                 {state.opening?.nameRu && (
@@ -308,12 +330,6 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
               accuracy={state.accuracy}
               ratings={state.ratings}
             />
-            <MoveList
-              moves={game.moves}
-              analysis={state.moves}
-              selectedPly={selectedPly}
-              onSelect={setSelectedPly}
-            />
           </>
         )}
         <Settings
@@ -324,6 +340,9 @@ export function ShadowPanel({ session, verdict, capture, onClose }: ShadowPanelP
           }}
         />
       </div>
+      {game && (
+        <MoveControls ply={selectedPly} lastPly={game.moves.length} onSelect={setSelectedPly} />
+      )}
     </div>
   );
 }
