@@ -133,6 +133,20 @@ function contradicts(move: GameMove, before: UciLine[], after: UciLine[]): boole
   return change > CONTRADICTION_PCT || (isBest && change < -CONTRADICTION_PCT);
 }
 
+/** Раздаёт задания свободным движкам. */
+export async function runPool<T>(
+  engines: PositionEngine[],
+  items: T[],
+  task: (engine: PositionEngine, item: T) => Promise<void>,
+): Promise<void> {
+  let next = 0;
+  await Promise.all(
+    engines.map(async (engine) => {
+      while (next < items.length) await task(engine, items[next++]!);
+    }),
+  );
+}
+
 export async function analyzeGame(
   game: GameRecord,
   engines: PositionEngine[],
@@ -147,56 +161,74 @@ export async function analyzeGame(
   const replay = new Chess(game.initialFen);
   for (let i = 0; i < total; i += 1) {
     if (i > 0) replay.move(game.moves[i - 1]!.san);
-    const terminal = terminalLine(replay, i === total - 1);
-    if (terminal) positions[i] = [terminal];
+    const ending = terminalLine(replay, i === total - 1);
+    if (ending) positions[i] = [ending];
   }
+
+  const terminal = new Set(positions.flatMap((lines, i) => (lines ? [i] : [])));
 
   const moves: (EngineMoveAnalysis | null)[] = game.moves.map(() => null);
-  let done = positions.filter(Boolean).length;
-  const updateMove = (i: number) => {
-    const before = positions[i];
-    const after = positions[i + 1];
-    if (before && after && moves[i] === null) moves[i] = buildMove(game.moves[i]!, before, after);
-  };
-
-  let nextBlock = 0;
-  const runEngine = async (engine: PositionEngine) => {
-    while (nextBlock < total) {
-      const start = nextBlock;
-      nextBlock += BLOCK_SIZE;
-      for (let i = start; i < Math.min(start + BLOCK_SIZE, total); i += 1) {
-        if (positions[i]) continue;
-        positions[i] = await engine.analyse({
-          initialFen: game.initialFen,
-          movesUci: movesUci.slice(0, i),
-          depth,
-          movetimeMs,
-          signal,
-        });
-        done += 1;
-        updateMove(i - 1);
-        updateMove(i);
-        onProgress?.(done, total, [...moves]);
-      }
-    }
-  };
-  await Promise.all(engines.map(runEngine));
-
-  // С конца партии: уточнённая оценка позиции сразу проверяет предыдущую.
-  for (let i = game.moves.length - 1; i >= 0; i -= 1) {
-    if (!contradicts(game.moves[i]!, positions[i]!, positions[i + 1]!)) continue;
-    positions[i] = await engines[0]!.analyse({
+  let done = terminal.size;
+  let work = total;
+  const search = (engine: PositionEngine, i: number, extraDepth = 0) =>
+    engine.analyse({
       initialFen: game.initialFen,
       movesUci: movesUci.slice(0, i),
-      depth: depth + RECHECK_EXTRA_DEPTH,
-      movetimeMs: movetimeMs * 2,
+      depth: depth + extraDepth,
+      movetimeMs: movetimeMs * (extraDepth > 0 ? 2 : 1),
       signal,
     });
+  const rebuildAround = (i: number) => {
     for (const index of [i - 1, i]) {
-      if (index < 0) continue;
-      moves[index] = buildMove(game.moves[index]!, positions[index]!, positions[index + 1]!);
+      const before = positions[index];
+      const after = positions[index + 1];
+      const move = game.moves[index];
+      if (move && before && after) moves[index] = buildMove(move, before, after);
     }
+  };
+  // Единица прибавлена на перепроверку: 100% появляется, только когда закончено всё.
+  const report = () => onProgress?.(done, work + 1, [...moves]);
+
+  const blocks: number[][] = [];
+  for (let i = 0; i < total; i += 1) {
+    if (terminal.has(i)) continue;
+    const block = blocks.at(-1);
+    if (block && block.length < BLOCK_SIZE) block.push(i);
+    else blocks.push([i]);
   }
+  await runPool(engines, blocks, async (engine, block) => {
+    for (const i of block) {
+      positions[i] = await search(engine, i);
+      done += 1;
+      rebuildAround(i);
+      report();
+    }
+  });
+
+  // Перепроверка противоречий. Каждая позиция считается глубже не больше одного раза.
+  const deepened = new Set<number>();
+  for (;;) {
+    const queue = new Set<number>();
+    for (let i = game.moves.length - 1; i >= 0; i -= 1) {
+      if (!contradicts(game.moves[i]!, positions[i]!, positions[i + 1]!)) continue;
+      // Уточнённая следующая позиция может снять противоречие сама.
+      if (queue.has(i + 1)) continue;
+      if (!deepened.has(i)) queue.add(i);
+      // Позиция до хода уже перепроверена: значит, ошиблась оценка после него.
+      else if (!deepened.has(i + 1) && !terminal.has(i + 1)) queue.add(i + 1);
+    }
+    if (queue.size === 0) break;
+    work += queue.size;
+    report();
+    await runPool(engines, [...queue], async (engine, i) => {
+      positions[i] = await search(engine, i, RECHECK_EXTRA_DEPTH);
+      deepened.add(i);
+      done += 1;
+      rebuildAround(i);
+      report();
+    });
+  }
+  onProgress?.(work, work, [...moves]);
 
   const result = moves as EngineMoveAnalysis[];
   const whiteWin = positions.map((lines, i) => {

@@ -2,11 +2,11 @@ import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type { Verdict } from '../adapters/fairPlayGuard';
 import { gameFromPgn } from '../core/game';
 import { PROFILES } from '../core/gameAnalyzer';
-import { askCoach, isLlmReady, NO_LLM } from '../core/byokLlm';
+import { askCoach, isLlmReady } from '../core/byokLlm';
 import { coachList, loadChoice, saveChoice } from '../core/coaches';
 import { compareWithBest, explainMove, formatLine } from '../core/explainerRu';
 import { readSetting, writeSetting } from '../core/gm';
-import { loadNicks, ownSide, saveNicks } from '../core/library';
+import { ownSide } from '../core/library';
 import type { AnalysisSession, SessionState } from '../core/session';
 import { plural } from '../core/russian';
 import { isSpeechSupported, speak, stopSpeaking } from '../core/speech';
@@ -22,7 +22,7 @@ import { ExplainCard } from './ExplainCard';
 import { MoveControls } from './MoveControls';
 import { MoveList } from './MoveList';
 import { ProMetricsCard } from './ProMetricsCard';
-import { Settings, type UserKeys } from './Settings';
+import { loadKeys, Settings, useLibraryChange } from './Settings';
 import { Summary } from './Summary';
 
 const VARIATION_PLIES = 6;
@@ -39,20 +39,17 @@ function variationFens(move: AnalyzedMove): string[] {
   return fens;
 }
 
+function loadProfile(): DepthProfile {
+  const saved = readSetting<string>('depthProfile', 'standard');
+  return saved in PROFILES ? (saved as DepthProfile) : 'standard';
+}
+
 const positionKey = (fen: string) => fen.split(' ').slice(0, 4).join(' ');
 
 function isRepetition(game: GameRecord, ply: number): boolean {
   const key = positionKey(game.moves[ply - 1]!.fenAfter);
   const fens = [game.initialFen, ...game.moves.slice(0, ply).map((move) => move.fenAfter)];
   return fens.filter((fen) => positionKey(fen) === key).length >= 3;
-}
-
-function loadKeys(): UserKeys {
-  return {
-    nicks: loadNicks(),
-    lichessToken: readSetting('lichessToken', ''),
-    llm: { ...NO_LLM, ...readSetting<Partial<UserKeys['llm']>>('llm', {}) },
-  };
 }
 
 export function LauncherButton({ onOpen }: { onOpen: () => void }) {
@@ -91,8 +88,9 @@ function ManualPgn({ onSubmit }: { onSubmit: (pgn: string) => string | null }) {
   );
 }
 
-function coachMessage(state: SessionState, verdict: Verdict): string {
+function coachMessage(state: SessionState, verdict: Verdict, isAtStart: boolean): string {
   if (!verdict.allowed) return verdict.messageRu;
+  if (isAtStart) return 'Начальная позиция. Листайте ходы кнопками внизу.';
   switch (state.status) {
     case 'loading':
       return 'Готовлю движок. При первом запуске он скачивается, дальше берётся из памяти браузера.';
@@ -103,8 +101,8 @@ function coachMessage(state: SessionState, verdict: Verdict): string {
     case 'pro':
       return 'Смотрю, что сыграли бы любители и где легко ошибиться.';
     case 'done':
-      if (state.savedProfile) {
-        return `Открыт сохранённый разбор: ${PROFILES[state.savedProfile].labelRu.toLowerCase()}. Выберите ход в списке или листайте кнопками внизу.`;
+      if (state.isSaved) {
+        return `Открыт сохранённый разбор: ${PROFILES[state.profile].labelRu.toLowerCase()}. Выберите ход в списке или листайте кнопками внизу.`;
       }
       return 'Разбор готов. Выберите ход в списке или листайте кнопками внизу.';
     case 'stopped':
@@ -164,10 +162,7 @@ export function ShadowPanel({
 }: ShadowPanelProps) {
   const isDocked = onClose === undefined;
   const [state, setState] = useState(session.state);
-  const [profile, setProfile] = useState<DepthProfile>(() => {
-    const saved = readSetting<string>('depthProfile', 'standard');
-    return saved in PROFILES ? (saved as DepthProfile) : 'standard';
-  });
+  const [profile, setProfile] = useState(loadProfile);
   const [keys, setKeys] = useState(loadKeys);
   const [choice, setChoice] = useState(loadChoice);
   const [isMenuOpen, setMenuOpen] = useState(false);
@@ -176,15 +171,22 @@ export function ShadowPanel({
   /** Режим «Лучший ход»: сколько полуходов варианта сыграно; null, если показана партия. */
   const [variationStep, setVariationStep] = useState<number | null>(null);
   const [isVariationPlaying, setVariationPlaying] = useState(false);
+  /** 0: начальная позиция, null: ход ещё не выбирали. */
   const [selectedPly, setSelectedPly] = useState<number | null>(null);
   const [manual, setManual] = useState(false);
   const [captureError, setCaptureError] = useState<string | null>(null);
   const panel = useRef<HTMLDivElement>(null);
 
   useEffect(() => session.subscribe(() => setState(session.state)), [session]);
+  useLibraryChange(() => {
+    setProfile(loadProfile());
+    setChoice(loadChoice());
+    setVoice(isSpeechSupported() && readSetting<boolean>('voice', false));
+  });
 
   const analyse = (game: GameRecord, recompute = false) => {
-    setSelectedPly(initialPly);
+    // Ход из ссылки или коллекции может не относиться к этой партии.
+    setSelectedPly(initialPly === null ? null : Math.min(initialPly, game.moves.length));
     setManual(false);
     setCaptureError(null);
     void session.start(game, {
@@ -269,12 +271,28 @@ export function ShadowPanel({
     return () => clearTimeout(timer);
   }, [isVariationPlaying, variationStep, lastStep]);
 
-  // Доска: партия, лучший ход со стрелкой или шаг варианта.
+  // Доска страницы двигается только при смене хода: повторный щелчок по нему ничего не изменит.
+  const shownPly = useRef<number | null>(null);
+  const showPly = (current: GameRecord, ply: number) => {
+    if (shownPly.current === ply) return;
+    shownPly.current = ply;
+    onShowPly(current, ply);
+  };
+  useEffect(() => {
+    shownPly.current = null;
+  }, [game]);
+
+  // Доска: партия, лучший ход со стрелкой или шаг варианта. Зависит от значений, а не от самого
+  // объекта хода: пока идёт анализ, он обновляется, а рисовать заново нечего.
+  const bestLine = selected?.linesBefore[0]!.pvUci.join(' ');
   useEffect(() => {
     if (!game || selectedPly === null) {
       onScene(null);
+    } else if (selectedPly === 0) {
+      showPly(game, 0);
+      onScene({ fen: game.initialFen, isVariation: true });
     } else if (variationStep === null || !selected) {
-      onShowPly(game, selectedPly);
+      showPly(game, selectedPly);
       const played = game.moves[selectedPly - 1]!;
       onScene({
         fen: played.fenAfter,
@@ -282,7 +300,7 @@ export function ShadowPanel({
       });
     } else if (variationStep === 0) {
       const squares = { from: selected.bestUci.slice(0, 2), to: selected.bestUci.slice(2, 4) };
-      onShowPly(game, selectedPly - 1);
+      showPly(game, selectedPly - 1);
       onScene({
         fen: selected.fenBefore,
         arrow: squares,
@@ -298,7 +316,7 @@ export function ShadowPanel({
         isVariation: true,
       });
     }
-  }, [game, selectedPly, selected, variationStep]);
+  }, [game, selectedPly, selected?.badge, bestLine, variationStep]);
   useEffect(
     () => () => {
       onScene(null);
@@ -312,7 +330,7 @@ export function ShadowPanel({
       ? variationStep === 0
         ? compareWithBest(selected, state.moves[index - 1] ?? null, choice.tone)
         : `Вариант: ${formatLine(selected.fenBefore, selected.linesBefore[0]!.pvSan, variationStep)}`
-      : (explanation?.short ?? coachMessage(state, verdict));
+      : (explanation?.short ?? coachMessage(state, verdict, selectedPly === 0));
 
   useEffect(() => {
     if (!voice) return;
@@ -322,7 +340,8 @@ export function ShadowPanel({
       speak(explanation.sections.map(({ text }) => text).join(' '));
     } else if (explanation) speak(coachText);
     else stopSpeaking();
-  }, [voice, explanation, isExplaining, variationStep === 0]);
+    // Реплика звучит один раз на ход: уточнение разбора в фоне её не перезапускает.
+  }, [voice, game, selectedPly, explanation !== null, isExplaining, variationStep === 0, choice.tone]);
 
   // Стрелки работают на всей странице, пока открыт разбор: щёлкать по панели не нужно.
   // Перехват на фазе погружения не даёт Chess.com сделать по тому же нажатию второй шаг.
@@ -332,11 +351,16 @@ export function ShadowPanel({
       const typing =
         target instanceof HTMLElement &&
         (target.isContentEditable || target.matches('textarea, select, input'));
-      if (!game || typing || event.ctrlKey || event.altKey || event.metaKey) return;
+      // Во время партии клавиши принадлежат Chess.com.
+      if (!verdict.allowed || !game || typing || event.ctrlKey || event.altKey || event.metaKey) return;
       const action = {
         // На кнопках меню и настроек пробел нажимает кнопку, на ходах и листании показывает лучший ход.
         Space:
-          target instanceof HTMLButtonElement && !target.closest('.moves, .controls') ? undefined : toggleBest,
+          target instanceof Element &&
+          target.closest('button, summary, a, label') &&
+          !target.closest('.moves, .controls')
+            ? undefined
+            : toggleBest,
         KeyE: () => setExplaining(!isExplaining),
         Escape: variationStep === null ? undefined : closeVariation,
       }[event.code];
@@ -351,9 +375,9 @@ export function ShadowPanel({
       const last = game.moves.length;
       const current = selectedPly ?? 0;
       const next = {
-        ArrowLeft: Math.max(1, current - 1),
+        ArrowLeft: Math.max(0, current - 1),
         ArrowRight: Math.min(last, current + 1),
-        ArrowUp: 1,
+        ArrowUp: 0,
         ArrowDown: last,
         // По расположению клавиши, чтобы работало и в русской раскладке.
         KeyK: nextKey,
@@ -365,7 +389,7 @@ export function ShadowPanel({
     };
     window.addEventListener('keydown', onKeyDown, true);
     return () => window.removeEventListener('keydown', onKeyDown, true);
-  }, [game, selectedPly, selected, nextKey, variationStep, isExplaining]);
+  }, [verdict.allowed, game, selectedPly, selected, nextKey, variationStep, isExplaining]);
 
   return (
     <div
@@ -545,6 +569,7 @@ export function ShadowPanel({
 
         {isExplaining && explanation && selected && (
           <ExplainCard
+            key={selected.ply}
             explanation={explanation}
             askAi={
               isLlmReady(keys.llm)
@@ -648,12 +673,7 @@ export function ShadowPanel({
 
         <Settings
           keys={keys}
-          onSave={(next) => {
-            setKeys(next);
-            writeSetting('lichessToken', next.lichessToken);
-            writeSetting('llm', next.llm);
-            saveNicks(next.nicks);
-          }}
+          onSave={setKeys}
         />
       </div>
       {game && (

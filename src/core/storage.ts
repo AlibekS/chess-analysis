@@ -123,3 +123,9 @@ export async function replaceGameFinds(gameId: string, finds: Find[]): Promise<v
   for (const find of finds) void transaction.store.put(find);
   await transaction.done;
 }
+
+export async function deleteFinds(ids: string[]): Promise<void> {
+  const transaction = (await db()).transaction('finds', 'readwrite');
+  for (const id of ids) void transaction.store.delete(id);
+  await transaction.done;
+}

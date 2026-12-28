@@ -2,6 +2,7 @@ import { hasSharedStorage, readSetting, writeSetting } from './gm';
 import { formatLine } from './explainerRu';
 import type { Opening } from './openingBook';
 import {
+  deleteFinds,
   getCoaches,
   getFinds,
   getReviews,
@@ -120,6 +121,11 @@ export function collectFinds(review: StoredReview, side: 'w' | 'b'): Find[] {
 /** Для показа хватает десяти полуходов варианта; иначе история занимала бы втрое больше места. */
 const STORED_PV = 10;
 
+export const trimReview = (review: StoredReview): StoredReview => ({
+  ...review,
+  moves: review.moves.map(trimMove),
+});
+
 function trimMove(move: AnalyzedMove): AnalyzedMove {
   const trim = (line: AnalyzedMove['evalAfter']) => ({
     ...line,
@@ -131,7 +137,7 @@ function trimMove(move: AnalyzedMove): AnalyzedMove {
 
 /** Сохраняет разбор и находки владельца. Возвращает число находок. */
 export async function saveReview(review: StoredReview, side: 'w' | 'b' | null): Promise<number> {
-  await putReviews([{ ...review, moves: review.moves.map(trimMove) }]);
+  await putReviews([trimReview(review)]);
   return saveFinds(review, side);
 }
 
@@ -139,8 +145,23 @@ export async function saveFinds(review: StoredReview, side: 'w' | 'b' | null): P
   if (!side) return 0;
   const finds = collectFinds(review, side);
   await replaceGameFinds(review.id, finds);
+  if (hasSharedStorage()) {
+    // Версия разбора нужна и тогда, когда находок не осталось: иначе вернулись бы старые.
+    const versions = readSetting<Versions>('collectionVersions', {});
+    writeSetting('collectionVersions', { ...versions, [review.id]: review.savedAt });
+  }
   await syncSharedFinds();
   return finds.length;
+}
+
+/** Время последнего разбора каждой партии. */
+type Versions = Record<string, number>;
+
+/** Оставляет находки только из последнего разбора каждой партии. */
+function latestFinds(finds: Find[], versions: Versions): Find[] {
+  const latest = new Map(Object.entries(versions));
+  for (const { gameId, savedAt } of finds) latest.set(gameId, Math.max(latest.get(gameId) ?? 0, savedAt));
+  return finds.filter((find) => find.savedAt >= latest.get(find.gameId)!);
 }
 
 const isFind = (value: unknown): value is Find => {
@@ -154,6 +175,8 @@ const isFind = (value: unknown): value is Find => {
     typeof find.fenAfter === 'string' &&
     typeof find.pgn === 'string' &&
     typeof find.savedAt === 'number' &&
+    Number.isInteger(find.ply) &&
+    find.ply! > 0 &&
     (find.badge === 'trilliant' || find.badge === 'brilliant')
   );
 };
@@ -165,11 +188,16 @@ const isFind = (value: unknown): value is Find => {
 export async function syncSharedFinds(): Promise<void> {
   if (!hasSharedStorage()) return;
   const shared = readSetting<unknown[]>('collection', []).filter(isFind);
-  const merged = new Map((await getFinds()).map((find) => [find.id, find]));
-  const incoming = shared.filter((find) => (merged.get(find.id)?.savedAt ?? 0) < find.savedAt);
-  if (incoming.length > 0) await putFinds(incoming);
-  for (const find of incoming) merged.set(find.id, find);
-  writeSetting('collection', [...merged.values()]);
+  const local = await getFinds();
+  const merged = new Map(local.map((find) => [find.id, find]));
+  for (const find of shared) {
+    if ((merged.get(find.id)?.savedAt ?? 0) < find.savedAt) merged.set(find.id, find);
+  }
+  const kept = latestFinds([...merged.values()], readSetting<Versions>('collectionVersions', {}));
+  const keptIds = new Set(kept.map((find) => find.id));
+  await deleteFinds(local.filter((find) => !keptIds.has(find.id)).map((find) => find.id));
+  await putFinds(kept);
+  writeSetting('collection', kept);
 }
 
 // --- Экспорт и импорт -----------------------------------------------------------------
@@ -204,6 +232,18 @@ export async function exportBackup(): Promise<Backup> {
   };
 }
 
+const isAnalyzedMove = (value: unknown): boolean => {
+  const move = value as Partial<AnalyzedMove> | null;
+  return (
+    typeof move?.playedUci === 'string' &&
+    typeof move.fenBefore === 'string' &&
+    Array.isArray(move.linesBefore) &&
+    move.linesBefore.length > 0 &&
+    Array.isArray(move.evalAfter?.pvSan) &&
+    (move.pro === null || Array.isArray(move.pro?.amateurTopMoves))
+  );
+};
+
 const isReview = (value: unknown): value is StoredReview => {
   const review = value as Partial<StoredReview> | null;
   return (
@@ -213,6 +253,7 @@ const isReview = (value: unknown): value is StoredReview => {
     Array.isArray(review.game.moves) &&
     Array.isArray(review.moves) &&
     review.moves.length === review.game.moves.length &&
+    review.moves.every(isAnalyzedMove) &&
     typeof review.accuracy === 'object' &&
     typeof review.opening === 'object'
   );
@@ -248,8 +289,15 @@ export async function importBackup(text: string): Promise<ImportResult> {
     const known = new Map(current.map((item) => [item.id, item.savedAt]));
     return incoming.filter((item) => (known.get(item.id) ?? 0) < item.savedAt);
   };
-  const finds = newer((backup.finds ?? []).filter(isFind), await getFinds());
-  const reviews = newer((backup.reviews ?? []).filter(isReview), await getReviews());
+  const known = await getReviews();
+  // Находка из старого разбора не возвращается, если партию с тех пор разобрали заново.
+  const versions: Versions = Object.fromEntries(known.map((review) => [review.id, review.savedAt]));
+  const local = await getFinds();
+  const incoming = (backup.finds ?? []).filter(isFind);
+  const kept = new Set(latestFinds([...local, ...incoming], versions));
+  await deleteFinds(local.filter((find) => !kept.has(find)).map((find) => find.id));
+  const finds = newer(incoming, local).filter((find) => kept.has(find));
+  const reviews = newer((backup.reviews ?? []).filter(isReview), known);
   await putFinds(finds);
   await putReviews(reviews);
   for (const coach of (backup.coaches ?? []).filter(isCoach)) await putCoach(coach);

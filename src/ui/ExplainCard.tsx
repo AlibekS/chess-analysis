@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useState } from 'preact/hooks';
 import type { Explanation } from '../core/explainerRu';
 
 interface ExplainCardProps {
@@ -12,20 +12,13 @@ export function ExplainCard({ explanation, askAi }: ExplainCardProps) {
     status: 'idle',
     text: '',
   });
-  // Ответ относится к одному ходу: опоздавший ответ к прошлому ходу отбрасывается.
-  const current = useRef(explanation);
-  useEffect(() => {
-    current.current = explanation;
-    setAi({ status: 'idle', text: '' });
-  }, [explanation]);
-
+  // Карточка создаётся заново для каждого хода, поэтому ответ к прошлому ходу сюда не попадёт.
   const ask = () => {
-    const asked = explanation;
-    const finish = (status: 'done' | 'error') => (text: string) => {
-      if (current.current === asked) setAi({ status, text });
-    };
     setAi({ status: 'loading', text: '' });
-    askAi!().then(finish('done'), (error: Error) => finish('error')(error.message));
+    askAi!().then(
+      (text) => setAi({ status: 'done', text }),
+      (error: Error) => setAi({ status: 'error', text: error.message }),
+    );
   };
 
   return (

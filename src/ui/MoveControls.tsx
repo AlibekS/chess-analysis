@@ -12,7 +12,7 @@ const ICONS = {
 };
 
 interface MoveControlsProps {
-  /** Выбранный полуход; null, если ход ещё не выбран. */
+  /** Выбранный полуход; 0: начальная позиция, null: ход ещё не выбран. */
   ply: number | null;
   lastPly: number;
   onSelect: (ply: number) => void;
@@ -49,8 +49,8 @@ export function MoveControls({ ply, lastPly, onSelect }: MoveControlsProps) {
 
   return (
     <nav class="controls" aria-label="Листание партии">
-      {button('first', 'К первому ходу', current <= 1, go(1))}
-      {button('previous', 'Предыдущий ход', current <= 1, go(current - 1))}
+      {button('first', 'К начальной позиции', current === 0, go(0))}
+      {button('previous', 'Предыдущий ход', current === 0, go(current - 1))}
       {playing
         ? button('pause', 'Пауза', false, () => setPlaying(false))
         : button('play', 'Просмотр партии', false, () => {

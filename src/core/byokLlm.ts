@@ -78,7 +78,7 @@ export function buildFacts(move: AnalyzedMove, explanation: Explanation, elo: nu
   };
 }
 
-const SAN_TOKEN = /(?<![\p{L}\d])(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8]|[a-h]x[a-h][1-8]|[a-h][18]=[QRBN])(?![\p{L}\d])/gu;
+const SAN_TOKEN = /(?<![\p{L}\d])(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8]|[a-h]x[a-h][1-8](?:=[QRBN])?|[a-h][18]=[QRBN])(?![\p{L}\d])/gu;
 const bare = (san: string) => san.replace(/[+#]/g, '');
 
 /** Ходы из ответа, которых нет в анализе. Простые упоминания полей (e4) ходами не считаются. */
@@ -141,11 +141,14 @@ function providerCall({ provider, apiKey, model }: LlmSettings, system: string, 
         body: {
           model,
           max_tokens: 16_000,
-          output_config: { effort: 'low' },
           system,
           messages: [{ role: 'user', content: user }],
-          // При отказе защитного фильтра запрос повторит другая модель; старые модели поля не знают.
-          ...(model === LLM_DEFAULTS.claude.model && { fallbacks: 'default' }),
+          // Эти поля знают не все модели Claude, поэтому они только для модели по умолчанию.
+          // fallbacks: при отказе защитного фильтра запрос повторит другая модель.
+          ...(model === LLM_DEFAULTS.claude.model && {
+            output_config: { effort: 'low' },
+            fallbacks: 'default',
+          }),
         },
         read: (data) => {
           const { content, stop_reason } = data as Json;

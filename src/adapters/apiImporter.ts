@@ -132,7 +132,11 @@ const lichessPlayer = (player: LichessPlayer): PlayerInfo => ({
   rating: player.rating ?? null,
 });
 
-const isOver = (game: LichessGame) => game.status !== 'created' && game.status !== 'started';
+/** Не начатые, идущие и отменённые партии разбирать нельзя или нечего. */
+const UNUSABLE = new Set(['created', 'started', 'aborted', 'noStart']);
+const isOver = (game: LichessGame) => !UNUSABLE.has(game.status);
+/** Сколько страниц подряд листать, если на них нет ни одной подходящей партии. */
+const MAX_EMPTY_PAGES = 10;
 
 function fromLichess(game: LichessGame): FoundGame | null {
   const standard = game.variant === 'standard' || game.variant === 'fromPosition';
@@ -152,7 +156,15 @@ function fromLichess(game: LichessGame): FoundGame | null {
  * Список партий игрока. С 2026 года Lichess отдаёт его только с личным токеном,
  * а без токена отвечает 404, будто игрока нет.
  */
-export async function lichessGames(nick: string, token: string, until?: number): Promise<GamePage> {
+export async function lichessGames(nick: string, token: string): Promise<GamePage> {
+  let page = await lichessPage(nick, token);
+  for (let i = 1; page.games.length === 0 && page.more && i < MAX_EMPTY_PAGES; i += 1) {
+    page = await page.more();
+  }
+  return page;
+}
+
+async function lichessPage(nick: string, token: string, until?: number): Promise<GamePage> {
   const name = cleanNick(nick);
   const query = new URLSearchParams({
     max: String(PAGE_SIZE),
@@ -180,7 +192,7 @@ export async function lichessGames(nick: string, token: string, until?: number):
   const oldest = all.at(-1)?.lastMoveAt;
   return {
     games: all.map(fromLichess).filter((game) => game !== null),
-    more: all.length === PAGE_SIZE && oldest ? () => lichessGames(nick, token, oldest - 1) : null,
+    more: all.length === PAGE_SIZE && oldest ? () => lichessPage(nick, token, oldest - 1) : null,
   };
 }
 
@@ -222,7 +234,7 @@ export async function gameByLink(link: GameLink, chessComNick: string): Promise<
   }
   // Публичный API Chess.com не умеет искать по номеру партии, только по архиву игрока.
   if (!chessComNick) {
-    throw new Error('Для ссылки Chess.com укажите ник одного из игроков: партия ищется в его архиве.');
+    throw new Error('Партия Chess.com ищется в архиве игрока. Сначала укажите ник в «Настройках» или найдите партию по нику.');
   }
   const months = (await chessComMonths(chessComNick)).slice(0, LINK_SEARCH_MONTHS);
   for (const month of months) {

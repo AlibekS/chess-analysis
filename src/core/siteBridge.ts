@@ -1,5 +1,5 @@
 import { hasSharedStorage, readSetting, writeSetting } from './gm';
-import { gameIdOf, loadNicks, NO_NICKS, syncSharedFinds, type StoredReview } from './library';
+import { gameIdOf, loadNicks, NO_NICKS, syncSharedFinds, trimReview, type StoredReview } from './library';
 import type { SessionState } from './session';
 import { putReviews } from './storage';
 
@@ -13,18 +13,21 @@ const PENDING_KEY = 'pendingReview';
 
 /** Готовый разбор уходит на сайт целиком: считать партию второй раз не придётся. */
 export function shareReview(state: SessionState): void {
-  const { game, opening, accuracy, ratings, moves } = state;
+  const { game, opening, accuracy, ratings, profile } = state;
+  const moves = state.moves.filter((move) => move !== null);
   if (!hasSharedStorage() || state.status !== 'done' || !game || !opening || !accuracy || !ratings) return;
-  const review: StoredReview = {
+  // Разбор без Maia в историю не попадает и здесь: на сайте он посчитается полностью.
+  if (!moves.some((move) => move.pro)) return;
+  const review = trimReview({
     id: gameIdOf(game),
     savedAt: Date.now(),
-    profile: state.savedProfile ?? 'standard',
+    profile,
     game,
     opening,
     accuracy,
     ratings,
-    moves: moves.filter((move) => move !== null),
-  };
+    moves,
+  });
   writeSetting(PENDING_KEY, review);
 }
 

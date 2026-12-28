@@ -1,7 +1,7 @@
 import {
+  completeHeaders,
   gameFromMoves,
   gameFromPgn,
-  normalizeResult,
   parseRating,
   UnsupportedVariantError,
 } from '../core/game';
@@ -66,7 +66,19 @@ function readSan(node: Element): string {
     }
   };
   visit(node.querySelector(SELECTORS.moveText) ?? node);
-  return parts.join('').replace(/\s+/g, '');
+  return toLatinSan(parts.join('').replace(/\s+/g, ''));
+}
+
+const RU_PIECES: Record<string, string> = { Кр: 'K', Ф: 'Q', Л: 'R', С: 'B', К: 'N' };
+const RU_FILES: Record<string, string> = { а: 'a', с: 'c', е: 'e', х: 'x' };
+
+/** Русская запись ходов («Кf3», «Сb5», «0-0») в международную, которую понимает chess.js. */
+export function toLatinSan(text: string): string {
+  if (/^[0OО]-[0OО]/.test(text)) return text.replace(/[0О]/g, 'O');
+  return text
+    .replace(/^(?:Кр|[ФЛСК])/, (piece) => RU_PIECES[piece]!)
+    .replace(/=?([ФЛСК])(?=[+#]?$)/, (_all, piece: string) => `=${RU_PIECES[piece]}`)
+    .replace(/[асех]/g, (letter) => RU_FILES[letter]!);
 }
 
 export function gameFromMoveList(doc: Document): GameRecord | null {
@@ -83,14 +95,7 @@ function fromBoard(): GameRecord | null {
   const board = pageWindow().document.querySelector<BoardElement>(SELECTORS.board);
   const pgn = board?.game?.getPGN?.();
   if (!pgn) return null;
-  const game = gameFromPgn(pgn, 'chesscom-board');
-  const dom = readDomHeaders(document);
-  if (game.white.name === 'Белые' && dom.White) game.white.name = String(dom.White);
-  if (game.black.name === 'Чёрные' && dom.Black) game.black.name = String(dom.Black);
-  game.white.rating ??= dom.WhiteElo as number | null;
-  game.black.rating ??= dom.BlackElo as number | null;
-  if (game.result === '*') game.result = normalizeResult(String(dom.Result));
-  return game;
+  return completeHeaders(gameFromPgn(pgn, 'chesscom-board'), readDomHeaders(document));
 }
 
 /**

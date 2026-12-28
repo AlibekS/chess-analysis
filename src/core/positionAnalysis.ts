@@ -1,4 +1,5 @@
 import { Chess } from 'chess.js';
+import { Board } from './board';
 import { toEngineLine } from './gameAnalyzer';
 import { MaiaEngine } from './maiaWorker';
 import { loadEngineFiles, StockfishEngine } from './stockfishWorker';
@@ -9,11 +10,6 @@ import type { EngineLine, HumanPrediction } from './types';
 export const POSITION_DEPTH = 22;
 const MOVETIME_MS = 30_000;
 
-export interface PositionAnalysis {
-  lines: EngineLine[];
-  human: HumanPrediction[] | null;
-}
-
 /** Проверяет FEN и возвращает его в нормальном виде; ошибка на русском. */
 export function normalizeFen(text: string): string {
   const parts = text.trim().split(/\s+/);
@@ -23,6 +19,13 @@ export function normalizeFen(text: string): string {
     chess = new Chess(fen);
   } catch {
     throw new Error('Не удалось прочитать FEN: проверьте расстановку и очередь хода.');
+  }
+  // Stockfish падает на позициях, которых не бывает: ход соперника, а его король под нашим боем.
+  const waiting = chess.turn() === 'w' ? 'b' : 'w';
+  if (Board.fromFen(chess.fen()).inCheck(waiting)) {
+    throw new Error(
+      `Такой позиции не бывает: ${waiting === 'w' ? 'белый' : 'чёрный'} король под шахом, а ходит другая сторона.`,
+    );
   }
   if (chess.isGameOver()) throw new Error('Партия в этой позиции уже закончена: разбирать нечего.');
   return chess.fen();
@@ -42,40 +45,30 @@ async function createEngine(): Promise<StockfishEngine> {
   return StockfishEngine.create(await loadEngineFiles());
 }
 
-export async function analyzePosition(
+/** Линии движка. От рейтинга любителей не зависят. */
+export async function searchPosition(fen: string, signal: AbortSignal): Promise<EngineLine[]> {
+  const engine = await createEngine();
+  try {
+    const raw = await engine.analyse({
+      initialFen: fen,
+      movesUci: [],
+      depth: POSITION_DEPTH,
+      movetimeMs: MOVETIME_MS,
+      signal,
+    });
+    return raw.map((line) => toEngineLine(line, fen));
+  } finally {
+    engine.dispose();
+  }
+}
+
+export async function predictPosition(
+  maia: MaiaEngine,
   fen: string,
   elo: number,
   signal: AbortSignal,
-  onUpdate: (change: Partial<PositionAnalysis>) => void,
-): Promise<void> {
-  const search = async () => {
-    const engine = await createEngine();
-    try {
-      const raw = await engine.analyse({
-        initialFen: fen,
-        movesUci: [],
-        depth: POSITION_DEPTH,
-        movetimeMs: MOVETIME_MS,
-        signal,
-      });
-      onUpdate({ lines: raw.map((line) => toEngineLine(line, fen)) });
-    } finally {
-      engine.dispose();
-    }
-  };
-  const predict = async () => {
-    const own = new AbortController();
-    const stop = () => own.abort();
-    signal.addEventListener('abort', stop, { once: true });
-    try {
-      const maia = await MaiaEngine.create(own.signal);
-      const legalMoves = new Chess(fen).moves({ verbose: true }).map(({ lan, san }) => ({ uci: lan, san }));
-      const [human] = await maia.predict([{ fens: [fen], legalMoves, selfElo: elo, oppoElo: elo }], own.signal);
-      onUpdate({ human: human! });
-    } finally {
-      own.abort();
-    }
-  };
-  // Без Maia остаются линии движка.
-  await Promise.all([search(), predict().catch(() => undefined)]);
+): Promise<HumanPrediction[]> {
+  const legalMoves = new Chess(fen).moves({ verbose: true }).map(({ lan, san }) => ({ uci: lan, san }));
+  const [human] = await maia.predict([{ fens: [fen], legalMoves, selfElo: elo, oppoElo: elo }], signal);
+  return human!;
 }

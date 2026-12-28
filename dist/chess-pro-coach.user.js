@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Chess Pro Coach (SF19 + Maia + David RU)
 // @namespace    https://github.com/AlibekS/chess-analysis
-// @version      1.0.0
+// @version      1.0.1
 // @description  Личный Pro-анализатор шахматных партий: Stockfish 19, Maia и тренер Дэвид на русском
 // @downloadURL  https://raw.githubusercontent.com/AlibekS/chess-analysis/main/dist/chess-pro-coach.user.js
 // @updateURL    https://raw.githubusercontent.com/AlibekS/chess-analysis/main/dist/chess-pro-coach.user.js
@@ -13,10 +13,11 @@
 // @connect      cdn.jsdelivr.net
 // @connect      explorer.lichess.org
 // @connect      chesscomfiles.com
+// @connect      chess.com
+// @connect      api.chess.com
 // @connect      api.anthropic.com
 // @connect      generativelanguage.googleapis.com
 // @connect      localhost
-// @connect      api.chess.com
 // @connect      lichess.org
 // @grant        GM_getValue
 // @grant        GM_setValue
@@ -3343,9 +3344,9 @@
 	}
 	var clockComment = (seconds) => {
 		const pad = (value) => String(value).padStart(2, "0");
-		const whole = Math.floor(seconds);
-		const tenths = Math.round((seconds - whole) * 10);
-		return `[%clk ${`${Math.floor(whole / 3600)}:${pad(Math.floor(whole / 60) % 60)}:${pad(whole % 60)}`}${tenths > 0 && tenths < 10 ? `.${tenths}` : ""}]`;
+		const tenths = Math.round(seconds * 10);
+		const whole = Math.floor(tenths / 10);
+		return `[%clk ${`${Math.floor(whole / 3600)}:${pad(Math.floor(whole / 60) % 60)}:${pad(whole % 60)}`}${tenths % 10 ? `.${tenths % 10}` : ""}]`;
 	};
 	function parseDate(headers) {
 		const match = (headers.UTCDate ?? headers.Date ?? "").match(/^(\d{4})[.-](\d{2})[.-](\d{2})$/);
@@ -3398,6 +3399,13 @@
 			throw new GameParseError("Не удалось прочитать PGN: проверьте, что запись скопирована целиком.");
 		}
 		return toRecord(chess, source);
+	}
+	function completeHeaders(game, headers) {
+		const chess = new Chess();
+		chess.loadPgn(game.pgn);
+		const known = chess.getHeaders();
+		for (const [key, value] of Object.entries(headers)) if ((!known[key] || known[key] === "?" || known[key] === "*") && value !== null && value !== "") chess.setHeader(key, String(value));
+		return toRecord(chess, game.source);
 	}
 	var UCI = /^([a-h][1-8])([a-h][1-8])([qrbn])?$/;
 	function gameFromMoves({ source, moves, headers, clocksSec }) {
@@ -3566,7 +3574,7 @@
 			kind: "analysis",
 			game: null
 		};
-		const game = path.match(/^\/game\/(?:(live|daily)\/)?(\d+)(?:\/|$)/) ?? path.match(/^\/(live)\/game\/(\d+)(?:\/|$)/);
+		const game = path.match(/^\/game\/(?:(live|daily)\/)?(\d+)(?:\/|$)/) ?? path.match(/^\/(live|daily)\/game\/(\d+)(?:\/|$)/);
 		if (game) return {
 			kind: "game",
 			game: {
@@ -3768,7 +3776,24 @@
 			}
 		};
 		visit(node.querySelector(SELECTORS.moveText) ?? node);
-		return parts.join("").replace(/\s+/g, "");
+		return toLatinSan(parts.join("").replace(/\s+/g, ""));
+	}
+	var RU_PIECES = {
+		Кр: "K",
+		Ф: "Q",
+		Л: "R",
+		С: "B",
+		К: "N"
+	};
+	var RU_FILES = {
+		а: "a",
+		с: "c",
+		е: "e",
+		х: "x"
+	};
+	function toLatinSan(text) {
+		if (/^[0OО]-[0OО]/.test(text)) return text.replace(/[0О]/g, "O");
+		return text.replace(/^(?:Кр|[ФЛСК])/, (piece) => RU_PIECES[piece]).replace(/=?([ФЛСК])(?=[+#]?$)/, (_all, piece) => `=${RU_PIECES[piece]}`).replace(/[асех]/g, (letter) => RU_FILES[letter]);
 	}
 	function gameFromMoveList(doc) {
 		for (const list of doc.querySelectorAll(SELECTORS.moveList)) {
@@ -3784,14 +3809,7 @@
 	function fromBoard() {
 		const pgn = pageWindow().document.querySelector(SELECTORS.board)?.game?.getPGN?.();
 		if (!pgn) return null;
-		const game = gameFromPgn(pgn, "chesscom-board");
-		const dom = readDomHeaders(document);
-		if (game.white.name === "Белые" && dom.White) game.white.name = String(dom.White);
-		if (game.black.name === "Чёрные" && dom.Black) game.black.name = String(dom.Black);
-		game.white.rating ??= dom.WhiteElo;
-		game.black.rating ??= dom.BlackElo;
-		if (game.result === "*") game.result = normalizeResult(String(dom.Result));
-		return game;
+		return completeHeaders(gameFromPgn(pgn, "chesscom-board"), readDomHeaders(document));
 	}
 	function captureGame() {
 		for (const read of [
@@ -4126,6 +4144,11 @@
 		for (const find of finds) transaction.store.put(find);
 		await transaction.done;
 	}
+	async function deleteFinds(ids) {
+		const transaction = (await db()).transaction("finds", "readwrite");
+		for (const id of ids) transaction.store.delete(id);
+		await transaction.done;
+	}
 	var NAMES_RU = {
 		david: "Дэвид",
 		mae: "Мэй",
@@ -4193,7 +4216,7 @@
 		}
 		return result.charAt(0).toUpperCase() + result.slice(1);
 	}
-	var IMAGE = /\.(?:png|webp|jpe?g|svg)(?:[?#]|$)/i;
+	var IMAGE = /\.(?:png|webp|jpe?g)(?:[?#]|$)/i;
 	var NAME = /^[A-Z][a-z]{1,14}$/;
 	var MAX_BYTES = 15e5;
 	var isChessComImage = (url) => {
@@ -4213,7 +4236,7 @@
 		for (const image of doc.querySelectorAll("[class*=\"coach\" i] img, img[class*=\"coach\" i]")) {
 			const holder = image.closest("button, label, li, [role=\"option\"], [class*=\"item\" i]");
 			const name = cleanName(image.alt) ?? cleanName(holder?.textContent);
-			if (name && isChessComImage(image.src)) found.push({
+			if (name && IMAGE.test(image.src) && isChessComImage(image.src)) found.push({
 				name,
 				url: image.src
 			});
@@ -4234,7 +4257,7 @@
 	}
 	var seenResources = new Set();
 	async function coachesFromNetwork() {
-		const urls = performance.getEntriesByType("resource").map((entry) => entry.name).filter((url) => /coach/i.test(url) && !IMAGE.test(url) && !/\.(?:js|css|woff2?|mp3|json\.map)(?:[?#]|$)/i.test(url)).filter((url) => url.startsWith(location.origin) && !seenResources.has(url)).slice(0, 3);
+		const urls = performance.getEntriesByType("resource").map((entry) => entry.name).filter((url) => /coach/i.test(url) && !IMAGE.test(url) && !/\.(?:svg|js|css|woff2?|mp3|json\.map)(?:[?#]|$)/i.test(url)).filter((url) => url.startsWith(location.origin) && !seenResources.has(url)).slice(0, 3);
 		return (await Promise.all(urls.map(async (url) => {
 			seenResources.add(url);
 			try {
@@ -4492,7 +4515,7 @@
 	};
 	function evalText(line, mover) {
 		const side = mover === "w" ? 1 : -1;
-		if (line.mateIn === 0) return mover === "w" ? "1-0" : "0-1";
+		if (line.mateIn === 0) return line.winPct >= 50 === (mover === "w") ? "1-0" : "0-1";
 		if (line.mateIn !== null) {
 			const mate = line.mateIn * side;
 			return `${mate > 0 ? "+" : "−"}М${Math.abs(mate)}`;
@@ -4501,6 +4524,54 @@
 		const text = Math.abs(pawns).toFixed(1).replace(".", ",");
 		if (text === "0,0") return text;
 		return (pawns > 0 ? "+" : "−") + text;
+	}
+	var SACRIFICE_VALUE = 1;
+	var toMove = (move) => /^[a-h][1-8][a-h][1-8][qrbn]?$/.test(move) ? {
+		from: move.slice(0, 2),
+		to: move.slice(2, 4),
+		promotion: move[4]
+	} : move;
+	function findSacrifice({ fenBefore, fenAfter, line }) {
+		const chess = new Chess(fenAfter);
+		const foe = chess.turn();
+		const me = opposite$1(foe);
+		const board = Board.fromFen(fenAfter);
+		const before = Board.fromFen(fenBefore).material(me);
+		const gained = board.material(me) - before;
+		let offer = null;
+		for (const reply of chess.moves({ verbose: true })) {
+			if (!reply.captured || reply.captured === "p") continue;
+			const net = board.exchange(reply.to, foe) - gained;
+			if (net >= SACRIFICE_VALUE && net > (offer?.net ?? 0)) offer = {
+				piece: {
+					type: reply.captured,
+					square: reply.to
+				},
+				net
+			};
+		}
+		if (!offer) return null;
+		try {
+			for (let i = 0; i < 6; i += 2) {
+				const reply = line[i];
+				const answer = line[i + 1];
+				if (!reply || !answer) return offer;
+				const taken = chess.move(toMove(reply));
+				const isAccepted = taken.captured && (taken.to === offer.piece.square || VALUE[taken.captured] >= 3);
+				if (i === 0 && !isAccepted) return offer;
+				chess.move(toMove(answer));
+				if (chess.isCheckmate()) return offer;
+				if (Board.fromFen(chess.fen()).material(me) - before > -1) return null;
+				if (!chess.isCheck()) return offer;
+			}
+		} catch {}
+		return offer;
+	}
+	function isTrueSacrifice(move) {
+		return findSacrifice({
+			...move,
+			line: move.evalAfter.pvSan
+		}) !== null;
 	}
 	var HOME_MINORS = {
 		w: {
@@ -4833,38 +4904,24 @@
 			this.sacrifices();
 		}
 		sacrifices() {
-			const gained = this.after.material(this.me) - this.before.material(this.me);
-			const replies = this.chessAfter.moves({ verbose: true }).filter((reply) => reply.captured);
-			let worst = null;
-			for (const reply of replies) {
-				const value = this.after.exchange(reply.to, this.foe);
-				if (!worst || value > worst.loss) worst = {
-					loss: value,
-					piece: {
-						type: reply.captured,
-						square: reply.to
-					}
-				};
+			if (this.piece.type === "p") {
+				const isOffered = this.after.exchange(this.move.to, this.foe) === 1;
+				if (this.inOpening && isOffered && !this.move.captured) this.add("gambit", this.piece);
 			}
-			if (!worst) return;
-			const net = worst.loss - gained;
-			if (worst.piece.type === "p") {
-				const isNew = worst.piece.square === this.move.to;
-				if (this.inOpening && isNew && net === 1 && !this.move.captured) this.add("gambit", worst.piece);
-				return;
-			}
-			if (net < 1) return;
-			const [reply, answer] = this.context.line ?? [];
-			const next = reply && answer ? this.playLine([reply, answer]) : null;
-			if (!next) return;
-			if (this.chessAfter.get(parseUci(reply).to)) {
-				if (Board.fromFen(next.fen()).material(this.me) - this.before.material(this.me) > -1 && !next.isCheckmate()) return;
-			}
-			const old = this.before.get(worst.piece.square);
-			if (worst.piece.square !== this.move.to && old?.color === this.me && this.before.exchange(worst.piece.square, this.foe) >= worst.loss) return;
-			if (worst.piece.type === "q") this.add("sacrifice_queen", worst.piece);
-			else if (worst.piece.type === "r") this.add(net <= 2 ? "sacrifice_exchange" : "sacrifice_rook", worst.piece);
-			else this.add("sacrifice_piece", worst.piece);
+			const line = this.context.line ?? [];
+			if (line.length < 2) return;
+			const offer = findSacrifice({
+				fenBefore: this.move.before,
+				fenAfter: this.move.after,
+				line
+			});
+			if (!offer) return;
+			const { piece, net } = offer;
+			const old = this.before.get(piece.square);
+			if (piece.square !== this.move.to && old?.color === this.me && this.before.exchange(piece.square, this.foe) >= net) return;
+			if (piece.type === "q") this.add("sacrifice_queen", piece);
+			else if (piece.type === "r") this.add(net <= 2 ? "sacrifice_exchange" : "sacrifice_rook", piece);
+			else this.add("sacrifice_piece", piece);
 		}
 		playLine(moves) {
 			const chess = new Chess(this.move.after);
@@ -6082,8 +6139,8 @@
 		if (!pro) return null;
 		const favourite = pro.amateurTopMoves[0];
 		const parts = [`Так сыграли бы ${findShare(move)} игроков с рейтингом около ${elo}.`];
-		if (favourite.uci !== move.playedUci) parts.push(`Чаще всего здесь выбирают ${favourite.san} (${Math.round(favourite.probability * 100)}%).`);
-		else if (isBad(move.badge)) parts.push("Это типичная ошибка: рука сама тянется к этому ходу.");
+		if (favourite && favourite.uci !== move.playedUci) parts.push(`Чаще всего здесь выбирают ${favourite.san} (${Math.round(favourite.probability * 100)}%).`);
+		else if (favourite && isBad(move.badge)) parts.push("Это типичная ошибка: рука сама тянется к этому ходу.");
 		if (pro.sharpness > 55) parts.push("Позиция критически острая: почти любой другой ход меняет результат.");
 		return parts.join(" ");
 	}
@@ -6122,7 +6179,10 @@
 		add("Что сделал ход", honest.length > 0 && `${move.playedSan} ${say(honest)}.`, honest.length === 0 && !bad && `${move.playedSan} не меняет оценку: ${evalText(move.evalAfter, move.color)}.`, minuses.length > 0 && `${honest.length > 0 ? "Минус:" : move.playedSan} ${say(minuses)}.`);
 		if (bad) add("В чём проблема", whyBad(move, facts, tone));
 		if (!isBest) add(bad ? "Как было лучше" : "Другой сильный ход", better.length > 0 ? `${bestText}: ${say(better)}.` : `${bestText}.`, best.pvSan.length > 1 && `Вариант: ${formatLine(move.fenBefore, best.pvSan)}.`);
-		else if (move.evalAfter.pvSan.length > 1) add("Как продолжить", `Главный вариант: ${formatLine(move.fenBefore, best.pvSan)}.`);
+		else if (move.evalAfter.pvSan.length > 1) {
+			const line = best.pvSan.length > 1 ? best.pvSan : [move.playedSan, ...move.evalAfter.pvSan];
+			add("Как продолжить", `Главный вариант: ${formatLine(move.fenBefore, line)}.`);
+		}
 		if (facts.replySan && move.evalAfter.mateIn !== 0) {
 			const threat = pickMotifs(facts.reply, tone, 2);
 			add("Лучший ответ соперника", threat.length > 0 ? `${facts.replySan} ${say(threat)}.` : `${facts.replySan}.`);
@@ -6192,6 +6252,10 @@
 		});
 	}
 	var STORED_PV = 10;
+	var trimReview = (review) => ({
+		...review,
+		moves: review.moves.map(trimMove)
+	});
 	function trimMove(move) {
 		const trim = (line) => ({
 			...line,
@@ -6205,31 +6269,40 @@
 		};
 	}
 	async function saveReview(review, side) {
-		await putReviews([{
-			...review,
-			moves: review.moves.map(trimMove)
-		}]);
+		await putReviews([trimReview(review)]);
 		return saveFinds(review, side);
 	}
 	async function saveFinds(review, side) {
 		if (!side) return 0;
 		const finds = collectFinds(review, side);
 		await replaceGameFinds(review.id, finds);
+		if (hasSharedStorage()) writeSetting("collectionVersions", {
+			...readSetting("collectionVersions", {}),
+			[review.id]: review.savedAt
+		});
 		await syncSharedFinds();
 		return finds.length;
 	}
+	function latestFinds(finds, versions) {
+		const latest = new Map(Object.entries(versions));
+		for (const { gameId, savedAt } of finds) latest.set(gameId, Math.max(latest.get(gameId) ?? 0, savedAt));
+		return finds.filter((find) => find.savedAt >= latest.get(find.gameId));
+	}
 	var isFind = (value) => {
 		const find = value;
-		return typeof find?.id === "string" && typeof find.gameId === "string" && typeof find.san === "string" && typeof find.uci === "string" && typeof find.fenBefore === "string" && typeof find.fenAfter === "string" && typeof find.pgn === "string" && typeof find.savedAt === "number" && (find.badge === "trilliant" || find.badge === "brilliant");
+		return typeof find?.id === "string" && typeof find.gameId === "string" && typeof find.san === "string" && typeof find.uci === "string" && typeof find.fenBefore === "string" && typeof find.fenAfter === "string" && typeof find.pgn === "string" && typeof find.savedAt === "number" && Number.isInteger(find.ply) && find.ply > 0 && (find.badge === "trilliant" || find.badge === "brilliant");
 	};
 	async function syncSharedFinds() {
 		if (!hasSharedStorage()) return;
 		const shared = readSetting("collection", []).filter(isFind);
-		const merged = new Map((await getFinds()).map((find) => [find.id, find]));
-		const incoming = shared.filter((find) => (merged.get(find.id)?.savedAt ?? 0) < find.savedAt);
-		if (incoming.length > 0) await putFinds(incoming);
-		for (const find of incoming) merged.set(find.id, find);
-		writeSetting("collection", [...merged.values()]);
+		const local = await getFinds();
+		const merged = new Map(local.map((find) => [find.id, find]));
+		for (const find of shared) if ((merged.get(find.id)?.savedAt ?? 0) < find.savedAt) merged.set(find.id, find);
+		const kept = latestFinds([...merged.values()], readSetting("collectionVersions", {}));
+		const keptIds = new Set(kept.map((find) => find.id));
+		await deleteFinds(local.filter((find) => !keptIds.has(find.id)).map((find) => find.id));
+		await putFinds(kept);
+		writeSetting("collection", kept);
 	}
 	var PORTABLE_SETTINGS = [
 		"nicks",
@@ -6253,9 +6326,13 @@
 			settings
 		};
 	}
+	var isAnalyzedMove = (value) => {
+		const move = value;
+		return typeof move?.playedUci === "string" && typeof move.fenBefore === "string" && Array.isArray(move.linesBefore) && move.linesBefore.length > 0 && Array.isArray(move.evalAfter?.pvSan) && (move.pro === null || Array.isArray(move.pro?.amateurTopMoves));
+	};
 	var isReview = (value) => {
 		const review = value;
-		return typeof review?.id === "string" && typeof review.savedAt === "number" && typeof review.game?.pgn === "string" && Array.isArray(review.game.moves) && Array.isArray(review.moves) && review.moves.length === review.game.moves.length && typeof review.accuracy === "object" && typeof review.opening === "object";
+		return typeof review?.id === "string" && typeof review.savedAt === "number" && typeof review.game?.pgn === "string" && Array.isArray(review.game.moves) && Array.isArray(review.moves) && review.moves.length === review.game.moves.length && review.moves.every(isAnalyzedMove) && typeof review.accuracy === "object" && typeof review.opening === "object";
 	};
 	var isCoach = (value) => {
 		const coach = value;
@@ -6274,8 +6351,14 @@
 			const known = new Map(current.map((item) => [item.id, item.savedAt]));
 			return incoming.filter((item) => (known.get(item.id) ?? 0) < item.savedAt);
 		};
-		const finds = newer((backup.finds ?? []).filter(isFind), await getFinds());
-		const reviews = newer((backup.reviews ?? []).filter(isReview), await getReviews());
+		const known = await getReviews();
+		const versions = Object.fromEntries(known.map((review) => [review.id, review.savedAt]));
+		const local = await getFinds();
+		const incoming = (backup.finds ?? []).filter(isFind);
+		const kept = new Set(latestFinds([...local, ...incoming], versions));
+		await deleteFinds(local.filter((find) => !kept.has(find)).map((find) => find.id));
+		const finds = newer(incoming, local).filter((find) => kept.has(find));
+		const reviews = newer((backup.reviews ?? []).filter(isReview), known);
 		await putFinds(finds);
 		await putReviews(reviews);
 		for (const coach of (backup.coaches ?? []).filter(isCoach)) await putCoach(coach);
@@ -6348,12 +6431,13 @@
 	}
 	function isTrilliant(f) {
 		if (f.humanProbability === null) return false;
-		return f.deltaW <= 2 && lineGap(f) >= 12 && f.winBefore >= 15 && f.winBefore <= 88 && f.humanProbability <= (f.isSacrifice ? .08 : .05);
+		return f.isEngineBest && f.deltaW <= 2 && lineGap(f) >= 12 && f.winBefore >= 15 && f.winBefore <= 88 && f.humanProbability <= (f.isSacrifice ? .08 : .05);
 	}
 	function isBrilliant(f) {
 		if (f.winSecond === null) return false;
-		if (f.isSacrifice && f.deltaW <= 3 && f.winAfter >= 45) return true;
-		return f.humanProbability !== null && f.deltaW <= 2 && lineGap(f) >= 8 && f.humanProbability <= .12 && f.winBefore >= 20 && f.winBefore <= 85;
+		const isNeeded = f.winBefore <= 88 || f.isEngineBest;
+		if (f.isSacrifice && isNeeded && f.deltaW <= 3 && f.winAfter >= 45) return true;
+		return f.isEngineBest && f.humanProbability !== null && f.deltaW <= 2 && lineGap(f) >= 8 && f.humanProbability <= .12 && f.winBefore >= 20 && f.winBefore <= 85;
 	}
 	function isGreat(f) {
 		if (!f.isEngineBest || f.winSecond === null || f.isRecapture || lineGap(f) < 12) return false;
@@ -6488,6 +6572,12 @@
 		const isBest = best.pv[0] === move.uci;
 		return change > CONTRADICTION_PCT || isBest && change < -10;
 	}
+	async function runPool(engines, items, task) {
+		let next = 0;
+		await Promise.all(engines.map(async (engine) => {
+			while (next < items.length) await task(engine, items[next++]);
+		}));
+	}
 	async function analyzeGame(game, engines, { profile, signal, onProgress }) {
 		assertAnalysisAllowed();
 		const { depth, movetimeMs } = PROFILES[profile];
@@ -6497,52 +6587,65 @@
 		const replay = new Chess(game.initialFen);
 		for (let i = 0; i < total; i += 1) {
 			if (i > 0) replay.move(game.moves[i - 1].san);
-			const terminal = terminalLine(replay, i === total - 1);
-			if (terminal) positions[i] = [terminal];
+			const ending = terminalLine(replay, i === total - 1);
+			if (ending) positions[i] = [ending];
 		}
+		const terminal = new Set(positions.flatMap((lines, i) => lines ? [i] : []));
 		const moves = game.moves.map(() => null);
-		let done = positions.filter(Boolean).length;
-		const updateMove = (i) => {
-			const before = positions[i];
-			const after = positions[i + 1];
-			if (before && after && moves[i] === null) moves[i] = buildMove(game.moves[i], before, after);
-		};
-		let nextBlock = 0;
-		const runEngine = async (engine) => {
-			while (nextBlock < total) {
-				const start = nextBlock;
-				nextBlock += BLOCK_SIZE;
-				for (let i = start; i < Math.min(start + BLOCK_SIZE, total); i += 1) {
-					if (positions[i]) continue;
-					positions[i] = await engine.analyse({
-						initialFen: game.initialFen,
-						movesUci: movesUci.slice(0, i),
-						depth,
-						movetimeMs,
-						signal
-					});
-					done += 1;
-					updateMove(i - 1);
-					updateMove(i);
-					onProgress?.(done, total, [...moves]);
-				}
-			}
-		};
-		await Promise.all(engines.map(runEngine));
-		for (let i = game.moves.length - 1; i >= 0; i -= 1) {
-			if (!contradicts(game.moves[i], positions[i], positions[i + 1])) continue;
-			positions[i] = await engines[0].analyse({
-				initialFen: game.initialFen,
-				movesUci: movesUci.slice(0, i),
-				depth: depth + RECHECK_EXTRA_DEPTH,
-				movetimeMs: movetimeMs * 2,
-				signal
-			});
+		let done = terminal.size;
+		let work = total;
+		const search = (engine, i, extraDepth = 0) => engine.analyse({
+			initialFen: game.initialFen,
+			movesUci: movesUci.slice(0, i),
+			depth: depth + extraDepth,
+			movetimeMs: movetimeMs * (extraDepth > 0 ? 2 : 1),
+			signal
+		});
+		const rebuildAround = (i) => {
 			for (const index of [i - 1, i]) {
-				if (index < 0) continue;
-				moves[index] = buildMove(game.moves[index], positions[index], positions[index + 1]);
+				const before = positions[index];
+				const after = positions[index + 1];
+				const move = game.moves[index];
+				if (move && before && after) moves[index] = buildMove(move, before, after);
 			}
+		};
+		const report = () => onProgress?.(done, work + 1, [...moves]);
+		const blocks = [];
+		for (let i = 0; i < total; i += 1) {
+			if (terminal.has(i)) continue;
+			const block = blocks.at(-1);
+			if (block && block.length < BLOCK_SIZE) block.push(i);
+			else blocks.push([i]);
 		}
+		await runPool(engines, blocks, async (engine, block) => {
+			for (const i of block) {
+				positions[i] = await search(engine, i);
+				done += 1;
+				rebuildAround(i);
+				report();
+			}
+		});
+		const deepened = new Set();
+		for (;;) {
+			const queue = new Set();
+			for (let i = game.moves.length - 1; i >= 0; i -= 1) {
+				if (!contradicts(game.moves[i], positions[i], positions[i + 1])) continue;
+				if (queue.has(i + 1)) continue;
+				if (!deepened.has(i)) queue.add(i);
+				else if (!deepened.has(i + 1) && !terminal.has(i + 1)) queue.add(i + 1);
+			}
+			if (queue.size === 0) break;
+			work += queue.size;
+			report();
+			await runPool(engines, [...queue], async (engine, i) => {
+				positions[i] = await search(engine, i, RECHECK_EXTRA_DEPTH);
+				deepened.add(i);
+				done += 1;
+				rebuildAround(i);
+				report();
+			});
+		}
+		onProgress?.(work, work, [...moves]);
 		const result = moves;
 		return {
 			moves: result,
@@ -6584,11 +6687,12 @@
 		const games = (entry) => entry.white + entry.draws + entry.black;
 		const total = games(response);
 		const legal = new Set(legalUci);
+		const listed = response.moves.reduce((sum, move) => sum + games(move), 0);
 		const share = new Map();
 		for (const move of response.moves) {
 			const castling = CASTLING[move.uci];
 			const uci = !legal.has(move.uci) && castling ? castling : move.uci;
-			if (total > 0 && legal.has(uci)) share.set(uci, games(move) / total);
+			if (listed > 0 && legal.has(uci)) share.set(uci, games(move) / listed);
 		}
 		return {
 			total,
@@ -6881,53 +6985,6 @@
 		}
 		return opening;
 	}
-	var PIECE_VALUE = {
-		p: 1,
-		n: 3,
-		b: 3,
-		r: 5,
-		q: 9,
-		k: 100
-	};
-	var other = (color) => color === "w" ? "b" : "w";
-	function staticExchange(fen, from, target) {
-		const board = new Chess(fen);
-		let attacker = board.get(from);
-		const victim = board.get(target);
-		if (!attacker || !victim) return 0;
-		const gains = [PIECE_VALUE[victim.type]];
-		let square = from;
-		while (attacker) {
-			board.remove(square);
-			const side = other(attacker.color);
-			const next = board.attackers(target, side).map((candidate) => ({
-				candidate,
-				piece: board.get(candidate)
-			})).sort((a, b) => PIECE_VALUE[a.piece.type] - PIECE_VALUE[b.piece.type])[0];
-			if (!next) break;
-			if (next.piece.type === "k" && board.attackers(target, attacker.color).length > 0) break;
-			gains.push(PIECE_VALUE[attacker.type] - gains.at(-1));
-			attacker = next.piece;
-			square = next.candidate;
-		}
-		for (let i = gains.length - 1; i > 0; i -= 1) gains[i - 1] = -Math.max(-gains[i - 1], gains[i]);
-		return gains[0];
-	}
-	function material(chess, color) {
-		let sum = 0;
-		for (const piece of chess.board().flat()) if (piece && piece.type !== "k") sum += PIECE_VALUE[piece.type] * (piece.color === color ? 1 : -1);
-		return sum;
-	}
-	function isTrueSacrifice(move) {
-		const before = material(new Chess(move.fenBefore), move.color);
-		const after = new Chess(move.fenAfter);
-		if (material(after, move.color) - before - Math.max(0, ...after.moves({ verbose: true }).filter((reply) => reply.captured && reply.captured !== "p").map((reply) => staticExchange(move.fenAfter, reply.from, reply.to))) > -1) return false;
-		const [reply, answer] = move.evalAfter.pvSan;
-		if (!reply?.includes("x") || !answer) return true;
-		after.move(reply);
-		after.move(answer);
-		return material(after, move.color) - before <= -1;
-	}
 	var DEFAULT_ELO = 1500;
 	var EXPLORER_PLIES = 24;
 	var MIN_CHECKED_PROBABILITY = .04;
@@ -6947,12 +7004,6 @@
 	}
 	function expectedHumanAccuracy(view) {
 		return view.predictions.reduce((sum, move) => sum + move.probability * moveAccuracy(lossOf(view, move.uci)), 0);
-	}
-	async function runPool(engines, items, task) {
-		let next = 0;
-		await Promise.all(engines.map(async (engine) => {
-			while (next < items.length) await task(engine, items[next++]);
-		}));
 	}
 	function playerElo(game, color) {
 		const [own, opponent] = color === "w" ? [game.white, game.black] : [game.black, game.white];
@@ -7300,17 +7351,30 @@
 		status: "idle",
 		game: null,
 		opening: null,
+		profile: "standard",
 		moves: [],
 		accuracy: null,
 		ratings: null,
 		progress: 0,
 		error: null,
 		notice: null,
-		savedProfile: null,
+		isSaved: false,
 		findsSaved: 0
 	};
 	function engineCount(cores, positions) {
 		return Math.max(1, Math.min(6, cores, Math.ceil(positions / 4)));
+	}
+	var shown = new WeakMap();
+	function withoutPro(move) {
+		let result = shown.get(move);
+		if (!result) {
+			result = {
+				...move,
+				pro: null
+			};
+			shown.set(move, result);
+		}
+		return result;
 	}
 	function abortable(promise, signal) {
 		return new Promise((resolve, reject) => {
@@ -7345,6 +7409,7 @@
 				status: "loading",
 				game,
 				opening,
+				profile,
 				moves: game.moves.map(() => null)
 			});
 			const engines = [];
@@ -7361,7 +7426,8 @@
 						moves,
 						accuracy,
 						ratings,
-						savedProfile: saved.profile
+						profile: saved.profile,
+						isSaved: true
 					});
 					patch({ findsSaved: await saveFinds(saved, ownSide).catch(() => 0) });
 					return;
@@ -7388,20 +7454,14 @@
 					signal,
 					onProgress: (done, total, partial) => patch({
 						progress: done / total,
-						moves: partial.map((move) => move && {
-							...move,
-							pro: null
-						})
+						moves: partial.map((move) => move && withoutPro(move))
 					})
 				});
 				patch({
 					status: "loading-maia",
 					progress: maiaProgress,
 					accuracy: base.accuracy,
-					moves: base.moves.map((move) => ({
-						...move,
-						pro: null
-					}))
+					moves: base.moves.map(withoutPro)
 				});
 				let notice = null;
 				const maia = await abortable(maiaLoading, signal).catch((error) => {
@@ -7477,28 +7537,39 @@
 	};
 	var SITE_URL = "https://alibeks.github.io/chess-analysis/";
 	var isSiteHost = () => location.href.startsWith(SITE_URL);
-	function handoffUrl(game, side) {
-		return `${SITE_URL}#${new URLSearchParams({
-			pgn: game.pgn,
-			side,
-			from: "script"
-		})}`;
+	function gameHash({ pgn, side, ply = null, isOwn = false, fromScript = false }) {
+		const params = new URLSearchParams({
+			pgn,
+			side
+		});
+		if (ply !== null) params.set("ply", String(ply));
+		if (isOwn) params.set("own", "1");
+		if (fromScript) params.set("from", "script");
+		return params.toString();
 	}
+	var handoffUrl = (game, side) => `${SITE_URL}#${gameHash({
+		pgn: game.pgn,
+		side,
+		isOwn: true,
+		fromScript: true
+	})}`;
 	var LIBRARY_EVENT = "cpc:library";
 	var PENDING_KEY = "pendingReview";
 	function shareReview(state) {
-		const { game, opening, accuracy, ratings, moves } = state;
+		const { game, opening, accuracy, ratings, profile } = state;
+		const moves = state.moves.filter((move) => move !== null);
 		if (!hasSharedStorage() || state.status !== "done" || !game || !opening || !accuracy || !ratings) return;
-		writeSetting(PENDING_KEY, {
+		if (!moves.some((move) => move.pro)) return;
+		writeSetting(PENDING_KEY, trimReview({
 			id: gameIdOf(game),
 			savedAt: Date.now(),
-			profile: state.savedProfile ?? "standard",
+			profile,
 			game,
 			opening,
 			accuracy,
 			ratings,
-			moves: moves.filter((move) => move !== null)
-		});
+			moves
+		}));
 	}
 	async function connectSite() {
 		try {
@@ -8075,7 +8146,7 @@
 			} }
 		};
 	}
-	var SAN_TOKEN = /(?<![\p{L}\d])(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8]|[a-h]x[a-h][1-8]|[a-h][18]=[QRBN])(?![\p{L}\d])/gu;
+	var SAN_TOKEN = /(?<![\p{L}\d])(?:O-O-O|O-O|[KQRBN][a-h]?[1-8]?x?[a-h][1-8]|[a-h]x[a-h][1-8](?:=[QRBN])?|[a-h][18]=[QRBN])(?![\p{L}\d])/gu;
 	var bare = (san) => san.replace(/[+#]/g, "");
 	function inventedMoves(text, move) {
 		const known = new Set([
@@ -8115,13 +8186,15 @@
 				body: {
 					model,
 					max_tokens: 16e3,
-					output_config: { effort: "low" },
 					system,
 					messages: [{
 						role: "user",
 						content: user
 					}],
-					...model === LLM_DEFAULTS.claude.model && { fallbacks: "default" }
+					...model === LLM_DEFAULTS.claude.model && {
+						output_config: { effort: "low" },
+						fallbacks: "default"
+					}
 				},
 				read: (data) => {
 					const { content, stop_reason } = data;
@@ -8435,27 +8508,18 @@
 			status: "idle",
 			text: ""
 		});
-		const current = _(explanation);
-		y(() => {
-			current.current = explanation;
-			setAi({
-				status: "idle",
-				text: ""
-			});
-		}, [explanation]);
 		const ask = () => {
-			const asked = explanation;
-			const finish = (status) => (text) => {
-				if (current.current === asked) setAi({
-					status,
-					text
-				});
-			};
 			setAi({
 				status: "loading",
 				text: ""
 			});
-			askAi().then(finish("done"), (error) => finish("error")(error.message));
+			askAi().then((text) => setAi({
+				status: "done",
+				text
+			}), (error) => setAi({
+				status: "error",
+				text: error.message
+			}));
 		};
 		return a$1("section", {
 			class: "card explain",
@@ -8528,8 +8592,8 @@
 			class: "controls",
 			"aria-label": "Листание партии",
 			children: [
-				button("first", "К первому ходу", current <= 1, go(1)),
-				button("previous", "Предыдущий ход", current <= 1, go(current - 1)),
+				button("first", "К начальной позиции", current === 0, go(0)),
+				button("previous", "Предыдущий ход", current === 0, go(current - 1)),
 				playing ? button("pause", "Пауза", false, () => setPlaying(false)) : button("play", "Просмотр партии", false, () => {
 					if (atEnd || current === 0) onSelect(1);
 					setPlaying(true);
@@ -8624,11 +8688,12 @@
 		});
 		const level = sharpnessLevel(pro.sharpness);
 		const top = pro.amateurTopMoves;
+		const source = top[0]?.source ?? "maia";
 		const rows = top.some((item) => item.uci === move.playedUci) ? top : [...top.slice(0, 2), {
 			uci: move.playedUci,
 			san: move.playedSan,
 			probability: pro.humanFindPct / 100,
-			source: top[0].source
+			source
 		}];
 		return a$1("section", {
 			class: "card pro",
@@ -8676,7 +8741,7 @@
 				a$1("p", {
 					class: "muted small",
 					children: [
-						SOURCE_RU[top[0].source],
+						SOURCE_RU[source],
 						" для рейтинга ",
 						elo,
 						". Зелёным отмечен лучший ход."
@@ -8764,9 +8829,39 @@
 			]
 		});
 	}
-	function Settings({ keys, onSave }) {
+	function loadKeys() {
+		return {
+			nicks: loadNicks(),
+			lichessToken: readSetting("lichessToken", ""),
+			llm: {
+				...NO_LLM,
+				...readSetting("llm", {})
+			}
+		};
+	}
+	function saveKeys(keys) {
+		writeSetting("lichessToken", keys.lichessToken);
+		writeSetting("llm", keys.llm);
+		saveNicks(keys.nicks);
+	}
+	function useLibraryChange(onChange) {
+		y(() => {
+			document.addEventListener(LIBRARY_EVENT, onChange);
+			return () => document.removeEventListener(LIBRARY_EVENT, onChange);
+		}, []);
+	}
+	function Settings({ keys, onSave, isOpen = false }) {
 		const [draft, setDraft] = s(keys);
 		const [saved, setSaved] = s(false);
+		const stored = _(JSON.stringify(keys));
+		useLibraryChange(() => {
+			const next = loadKeys();
+			if (JSON.stringify(next) === stored.current) return;
+			stored.current = JSON.stringify(next);
+			setDraft(next);
+			setSaved(false);
+			onSave(next);
+		});
 		const edit = (change) => {
 			setDraft({
 				...draft,
@@ -8782,13 +8877,14 @@
 		const defaults = llm.provider === "none" ? null : LLM_DEFAULTS[llm.provider];
 		return a$1("details", {
 			class: "card settings",
+			open: isOpen,
 			children: [
 				a$1("summary", { children: "Настройки" }),
 				a$1("form", {
 					class: "manual",
 					onSubmit: (event) => {
 						event.preventDefault();
-						onSave({
+						const next = {
 							nicks: {
 								chesscom: nicks.chesscom.trim(),
 								lichess: nicks.lichess.trim()
@@ -8799,7 +8895,10 @@
 								apiKey: llm.apiKey.trim(),
 								model: llm.model.trim() || (defaults?.model ?? "")
 							}
-						});
+						};
+						saveKeys(next);
+						stored.current = JSON.stringify(next);
+						onSave(next);
 						setSaved(true);
 					},
 					children: [
@@ -8991,20 +9090,14 @@
 		}
 		return fens;
 	}
+	function loadProfile() {
+		const saved = readSetting("depthProfile", "standard");
+		return saved in PROFILES ? saved : "standard";
+	}
 	var positionKey = (fen) => fen.split(" ").slice(0, 4).join(" ");
 	function isRepetition(game, ply) {
 		const key = positionKey(game.moves[ply - 1].fenAfter);
 		return [game.initialFen, ...game.moves.slice(0, ply).map((move) => move.fenAfter)].filter((fen) => positionKey(fen) === key).length >= 3;
-	}
-	function loadKeys() {
-		return {
-			nicks: loadNicks(),
-			lichessToken: readSetting("lichessToken", ""),
-			llm: {
-				...NO_LLM,
-				...readSetting("llm", {})
-			}
-		};
 	}
 	function LauncherButton({ onOpen }) {
 		return a$1("button", {
@@ -9050,15 +9143,16 @@
 			]
 		});
 	}
-	function coachMessage(state, verdict) {
+	function coachMessage(state, verdict, isAtStart) {
 		if (!verdict.allowed) return verdict.messageRu;
+		if (isAtStart) return "Начальная позиция. Листайте ходы кнопками внизу.";
 		switch (state.status) {
 			case "loading": return "Готовлю движок. При первом запуске он скачивается, дальше берётся из памяти браузера.";
 			case "analyzing": return "Проверяю партию ход за ходом. Готовые ходы уже можно открывать.";
 			case "loading-maia": return "Ходы проверены. Загружаю модель, которая играет как человек: это нужно один раз.";
 			case "pro": return "Смотрю, что сыграли бы любители и где легко ошибиться.";
 			case "done":
-				if (state.savedProfile) return `Открыт сохранённый разбор: ${PROFILES[state.savedProfile].labelRu.toLowerCase()}. Выберите ход в списке или листайте кнопками внизу.`;
+				if (state.isSaved) return `Открыт сохранённый разбор: ${PROFILES[state.profile].labelRu.toLowerCase()}. Выберите ход в списке или листайте кнопками внизу.`;
 				return "Разбор готов. Выберите ход в списке или листайте кнопками внизу.";
 			case "stopped": return "Разбор остановлен. Посчитанные ходы остались в списке.";
 			case "error": return "Разбор не удался. Причина указана ниже.";
@@ -9080,10 +9174,7 @@
 	function ShadowPanel({ session, verdict, capture, harvested, onShowPly, onScene, bottomSide, initialPly = null, onOpenSite, onClose }) {
 		const isDocked = onClose === void 0;
 		const [state, setState] = s(session.state);
-		const [profile, setProfile] = s(() => {
-			const saved = readSetting("depthProfile", "standard");
-			return saved in PROFILES ? saved : "standard";
-		});
+		const [profile, setProfile] = s(loadProfile);
 		const [keys, setKeys] = s(loadKeys);
 		const [choice, setChoice] = s(loadChoice);
 		const [isMenuOpen, setMenuOpen] = s(false);
@@ -9096,8 +9187,13 @@
 		const [captureError, setCaptureError] = s(null);
 		const panel = _(null);
 		y(() => session.subscribe(() => setState(session.state)), [session]);
+		useLibraryChange(() => {
+			setProfile(loadProfile());
+			setChoice(loadChoice());
+			setVoice(isSpeechSupported() && readSetting("voice", false));
+		});
 		const analyse = (game, recompute = false) => {
-			setSelectedPly(initialPly);
+			setSelectedPly(initialPly === null ? null : Math.min(initialPly, game.moves.length));
 			setManual(false);
 			setCaptureError(null);
 			session.start(game, {
@@ -9175,10 +9271,26 @@
 			variationStep,
 			lastStep
 		]);
+		const shownPly = _(null);
+		const showPly = (current, ply) => {
+			if (shownPly.current === ply) return;
+			shownPly.current = ply;
+			onShowPly(current, ply);
+		};
+		y(() => {
+			shownPly.current = null;
+		}, [game]);
+		const bestLine = selected?.linesBefore[0].pvUci.join(" ");
 		y(() => {
 			if (!game || selectedPly === null) onScene(null);
-			else if (variationStep === null || !selected) {
-				onShowPly(game, selectedPly);
+			else if (selectedPly === 0) {
+				showPly(game, 0);
+				onScene({
+					fen: game.initialFen,
+					isVariation: true
+				});
+			} else if (variationStep === null || !selected) {
+				showPly(game, selectedPly);
 				const played = game.moves[selectedPly - 1];
 				onScene({
 					fen: played.fenAfter,
@@ -9192,7 +9304,7 @@
 					from: selected.bestUci.slice(0, 2),
 					to: selected.bestUci.slice(2, 4)
 				};
-				onShowPly(game, selectedPly - 1);
+				showPly(game, selectedPly - 1);
 				onScene({
 					fen: selected.fenBefore,
 					arrow: squares,
@@ -9210,14 +9322,15 @@
 		}, [
 			game,
 			selectedPly,
-			selected,
+			selected?.badge,
+			bestLine,
 			variationStep
 		]);
 		y(() => () => {
 			onScene(null);
 			stopSpeaking();
 		}, []);
-		const coachText = variationStep !== null && selected ? variationStep === 0 ? compareWithBest(selected, state.moves[index - 1] ?? null, choice.tone) : `Вариант: ${formatLine(selected.fenBefore, selected.linesBefore[0].pvSan, variationStep)}` : explanation?.short ?? coachMessage(state, verdict);
+		const coachText = variationStep !== null && selected ? variationStep === 0 ? compareWithBest(selected, state.moves[index - 1] ?? null, choice.tone) : `Вариант: ${formatLine(selected.fenBefore, selected.linesBefore[0].pvSan, variationStep)}` : explanation?.short ?? coachMessage(state, verdict, selectedPly === 0);
 		y(() => {
 			if (!voice) return;
 			if (variationStep) return;
@@ -9226,17 +9339,20 @@
 			else stopSpeaking();
 		}, [
 			voice,
-			explanation,
+			game,
+			selectedPly,
+			explanation !== null,
 			isExplaining,
-			variationStep === 0
+			variationStep === 0,
+			choice.tone
 		]);
 		y(() => {
 			const onKeyDown = (event) => {
 				const target = event.composedPath()[0];
 				const typing = target instanceof HTMLElement && (target.isContentEditable || target.matches("textarea, select, input"));
-				if (!game || typing || event.ctrlKey || event.altKey || event.metaKey) return;
+				if (!verdict.allowed || !game || typing || event.ctrlKey || event.altKey || event.metaKey) return;
 				const action = {
-					Space: target instanceof HTMLButtonElement && !target.closest(".moves, .controls") ? void 0 : toggleBest,
+					Space: target instanceof Element && target.closest("button, summary, a, label") && !target.closest(".moves, .controls") ? void 0 : toggleBest,
 					KeyE: () => setExplaining(!isExplaining),
 					Escape: variationStep === null ? void 0 : closeVariation
 				}[event.code];
@@ -9250,9 +9366,9 @@
 				const last = game.moves.length;
 				const current = selectedPly ?? 0;
 				const next = {
-					ArrowLeft: Math.max(1, current - 1),
+					ArrowLeft: Math.max(0, current - 1),
 					ArrowRight: Math.min(last, current + 1),
-					ArrowUp: 1,
+					ArrowUp: 0,
 					ArrowDown: last,
 					KeyK: nextKey
 				}[event.code];
@@ -9264,6 +9380,7 @@
 			window.addEventListener("keydown", onKeyDown, true);
 			return () => window.removeEventListener("keydown", onKeyDown, true);
 		}, [
+			verdict.allowed,
 			game,
 			selectedPly,
 			selected,
@@ -9465,7 +9582,7 @@
 						isExplaining && explanation && selected && a$1(ExplainCard, {
 							explanation,
 							askAi: isLlmReady(keys.llm) ? () => askCoach(keys.llm, selected, explanation, choice.tone, elo) : null
-						}),
+						}, selected.ply),
 						state.findsSaved > 0 && selected === null && a$1("section", {
 							class: "card found",
 							children: a$1("p", { children: [
@@ -9570,12 +9687,7 @@
 						} }),
 						a$1(Settings, {
 							keys,
-							onSave: (next) => {
-								setKeys(next);
-								writeSetting("lichessToken", next.lichessToken);
-								writeSetting("llm", next.llm);
-								saveNicks(next.nicks);
-							}
+							onSave: setKeys
 						})
 					]
 				}),
@@ -9662,7 +9774,8 @@
 	function update() {
 		verdict = pollFairPlay();
 		if (!verdict.allowed) {
-			session.stop(verdict.messageRu);
+			if (!(verdict.code === "active-game" || parsePage(location.pathname).kind === "play")) session.stop(verdict.messageRu);
+			else if (session.state.status !== "idle") session.reset();
 			boardLayer.show(null);
 		}
 		const key = currentPageKey();

@@ -10,6 +10,7 @@ import {
   VALUE,
   type PieceRef,
 } from './board';
+import { findSacrifice } from './exchange';
 
 /**
  * Детектор шахматных событий. Для любого хода в любой позиции возвращает только то, что
@@ -473,37 +474,24 @@ class Detector {
   }
 
   private sacrifices(): void {
-    const gained = this.after.material(this.me) - this.before.material(this.me);
-    const replies = this.chessAfter.moves({ verbose: true }).filter((reply) => reply.captured);
-    let worst: { loss: number; piece: PieceRef } | null = null;
-    for (const reply of replies) {
-      const value = this.after.exchange(reply.to, this.foe);
-      if (!worst || value > worst.loss)
-        worst = { loss: value, piece: { type: reply.captured!, square: reply.to } };
+    if (this.piece.type === 'p') {
+      const isOffered = this.after.exchange(this.move.to, this.foe) === 1;
+      if (this.inOpening && isOffered && !this.move.captured) this.add('gambit', this.piece);
     }
-    if (!worst) return;
-    const net = worst.loss - gained;
-    if (worst.piece.type === 'p') {
-      const isNew = worst.piece.square === this.move.to;
-      if (this.inOpening && isNew && net === 1 && !this.move.captured) this.add('gambit', worst.piece);
-      return;
-    }
-    if (net < 1) return;
-    // Материал отыгрывается следующим же ходом: это размен, а не жертва.
-    const [reply, answer] = this.context.line ?? [];
-    const next = reply && answer ? this.playLine([reply, answer]) : null;
-    if (!next) return;
-    if (this.chessAfter.get(parseUci(reply!).to as Move['to'])) {
-      const balance = Board.fromFen(next.fen()).material(this.me) - this.before.material(this.me);
-      if (balance > -1 && !next.isCheckmate()) return;
-    }
-    // Не считаем жертвой фигуру, которая и так терялась до хода.
-    const old = this.before.get(worst.piece.square);
-    if (worst.piece.square !== this.move.to && old?.color === this.me && this.before.exchange(worst.piece.square, this.foe) >= worst.loss)
-      return;
-    if (worst.piece.type === 'q') this.add('sacrifice_queen', worst.piece);
-    else if (worst.piece.type === 'r') this.add(net <= 2 ? 'sacrifice_exchange' : 'sacrifice_rook', worst.piece);
-    else this.add('sacrifice_piece', worst.piece);
+    const line = this.context.line ?? [];
+    // Без варианта нельзя сказать, отыгрывается ли материал.
+    if (line.length < 2) return;
+    const offer = findSacrifice({ fenBefore: this.move.before, fenAfter: this.move.after, line });
+    if (!offer) return;
+    const { piece, net } = offer;
+    // Не называем жертвой фигуру, которая и так терялась до хода.
+    const old = this.before.get(piece.square);
+    const wasLost =
+      piece.square !== this.move.to && old?.color === this.me && this.before.exchange(piece.square, this.foe) >= net;
+    if (wasLost) return;
+    if (piece.type === 'q') this.add('sacrifice_queen', piece);
+    else if (piece.type === 'r') this.add(net <= 2 ? 'sacrifice_exchange' : 'sacrifice_rook', piece);
+    else this.add('sacrifice_piece', piece);
   }
 
   private playLine(moves: string[]): Chess | null {

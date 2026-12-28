@@ -27,10 +27,11 @@ function parseClock(comment: string | undefined): number | null {
 
 const clockComment = (seconds: number) => {
   const pad = (value: number) => String(value).padStart(2, '0');
-  const whole = Math.floor(seconds);
-  const tenths = Math.round((seconds - whole) * 10);
+  // Округление до десятых раньше деления на минуты: иначе 59,96 превращалось бы в 59.
+  const tenths = Math.round(seconds * 10);
+  const whole = Math.floor(tenths / 10);
   const time = `${Math.floor(whole / 3600)}:${pad(Math.floor(whole / 60) % 60)}:${pad(whole % 60)}`;
-  return `[%clk ${time}${tenths > 0 && tenths < 10 ? `.${tenths}` : ''}]`;
+  return `[%clk ${time}${tenths % 10 ? `.${tenths % 10}` : ''}]`;
 };
 
 function parseDate(headers: Record<string, string>): string | null {
@@ -88,6 +89,21 @@ export function gameFromPgn(pgn: string, source: GameRecord['source'] = 'pgn'): 
     throw new GameParseError('Не удалось прочитать PGN: проверьте, что запись скопирована целиком.');
   }
   return toRecord(chess, source);
+}
+
+/** Дописывает в PGN недостающие заголовки, чтобы партия не теряла игроков при передаче. */
+export function completeHeaders(
+  game: GameRecord,
+  headers: Record<string, string | number | null>,
+): GameRecord {
+  const chess = new Chess();
+  chess.loadPgn(game.pgn);
+  const known = chess.getHeaders();
+  for (const [key, value] of Object.entries(headers)) {
+    const isMissing = !known[key] || known[key] === '?' || known[key] === '*';
+    if (isMissing && value !== null && value !== '') chess.setHeader(key, String(value));
+  }
+  return toRecord(chess, game.source);
 }
 
 export interface MoveListInput {

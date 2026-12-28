@@ -1,7 +1,9 @@
-import { useState } from 'preact/hooks';
-import { NO_NICKS, type Nicks } from '../core/library';
+import { useEffect, useRef, useState } from 'preact/hooks';
+import { readSetting, writeSetting } from '../core/gm';
+import { loadNicks, NO_NICKS, saveNicks, type Nicks } from '../core/library';
+import { LIBRARY_EVENT } from '../core/siteBridge';
 import { DataTransfer } from './DataTransfer';
-import { LLM_DEFAULTS, type LlmProvider, type LlmSettings } from '../core/byokLlm';
+import { LLM_DEFAULTS, NO_LLM, type LlmProvider, type LlmSettings } from '../core/byokLlm';
 
 export interface UserKeys {
   lichessToken: string;
@@ -9,15 +11,54 @@ export interface UserKeys {
   nicks: Nicks;
 }
 
+export function loadKeys(): UserKeys {
+  return {
+    nicks: loadNicks(),
+    lichessToken: readSetting('lichessToken', ''),
+    llm: { ...NO_LLM, ...readSetting<Partial<LlmSettings>>('llm', {}) },
+  };
+}
+
+function saveKeys(keys: UserKeys): void {
+  writeSetting('lichessToken', keys.lichessToken);
+  writeSetting('llm', keys.llm);
+  saveNicks(keys.nicks);
+}
+
+/** Вызывает обработчик, когда данные изменились снаружи: импорт файла или обмен с Chess.com. */
+export function useLibraryChange(onChange: () => void): void {
+  useEffect(() => {
+    document.addEventListener(LIBRARY_EVENT, onChange);
+    return () => document.removeEventListener(LIBRARY_EVENT, onChange);
+  }, []);
+}
+
+/** Раздел «Настройки» сайта. */
+export function SettingsPage() {
+  return <Settings keys={loadKeys()} onSave={() => undefined} isOpen />;
+}
+
 interface SettingsProps {
   keys: UserKeys;
+  /** Настройки уже записаны в хранилище. */
   onSave: (keys: UserKeys) => void;
+  isOpen?: boolean;
 }
 
 /** Необязательные личные ключи: без них всё работает на Stockfish, Maia и детекторе мотивов. */
-export function Settings({ keys, onSave }: SettingsProps) {
+export function Settings({ keys, onSave, isOpen = false }: SettingsProps) {
   const [draft, setDraft] = useState(keys);
   const [saved, setSaved] = useState(false);
+  // Импорт мог принести другие ники: иначе «Сохранить» затёрло бы их старыми полями.
+  const stored = useRef(JSON.stringify(keys));
+  useLibraryChange(() => {
+    const next = loadKeys();
+    if (JSON.stringify(next) === stored.current) return;
+    stored.current = JSON.stringify(next);
+    setDraft(next);
+    setSaved(false);
+    onSave(next);
+  });
   const edit = (change: Partial<UserKeys>) => {
     setDraft({ ...draft, ...change });
     setSaved(false);
@@ -27,17 +68,20 @@ export function Settings({ keys, onSave }: SettingsProps) {
   const defaults = llm.provider === 'none' ? null : LLM_DEFAULTS[llm.provider];
 
   return (
-    <details class="card settings">
+    <details class="card settings" open={isOpen}>
       <summary>Настройки</summary>
       <form
         class="manual"
         onSubmit={(event) => {
           event.preventDefault();
-          onSave({
+          const next = {
             nicks: { chesscom: nicks.chesscom.trim(), lichess: nicks.lichess.trim() },
             lichessToken: draft.lichessToken.trim(),
             llm: { ...llm, apiKey: llm.apiKey.trim(), model: llm.model.trim() || (defaults?.model ?? '') },
-          });
+          };
+          saveKeys(next);
+          stored.current = JSON.stringify(next);
+          onSave(next);
           setSaved(true);
         }}
       >

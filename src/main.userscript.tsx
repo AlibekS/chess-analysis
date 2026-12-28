@@ -104,7 +104,11 @@ function close(): void {
 function update(): void {
   verdict = pollFairPlay();
   if (!verdict.allowed) {
-    session.stop(verdict.messageRu);
+    // Началась новая партия: прошлый разбор закрываем целиком. На /play у партий нет номера в
+    // адресе, и иначе после реванша на экране осталась бы прошлая.
+    const isNewGame = verdict.code === 'active-game' || parsePage(location.pathname).kind === 'play';
+    if (!isNewGame) session.stop(verdict.messageRu);
+    else if (session.state.status !== 'idle') session.reset();
     // Подсказки на доске во время партии недопустимы так же, как и сам анализ.
     boardLayer.show(null);
   }

@@ -59,7 +59,7 @@ export function parsePage(pathname: string): PageInfo {
 
   const game =
     path.match(/^\/game\/(?:(live|daily)\/)?(\d+)(?:\/|$)/) ??
-    path.match(/^\/(live)\/game\/(\d+)(?:\/|$)/);
+    path.match(/^\/(live|daily)\/game\/(\d+)(?:\/|$)/);
   if (game) {
     return { kind: 'game', game: { type: (game[1] ?? 'live') as GameRef['type'], id: game[2]! } };
   }

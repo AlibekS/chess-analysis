@@ -16,7 +16,8 @@ import type { GameRecord } from '../core/types';
 type Site = 'chesscom' | 'lichess';
 
 interface FindViewProps {
-  onGame: (game: GameRecord, side: 'w' | 'b') => void;
+  /** isOwn: партия найдена по нику, и искали именно этого игрока. */
+  onGame: (game: GameRecord, side: 'w' | 'b', isOwn: boolean) => void;
   onPosition: (fen: string) => void;
   /** Уже разобранные партии. */
   reviewed: ReadonlySet<string>;
@@ -59,7 +60,7 @@ export function FindView({ onGame, onPosition, reviewed }: FindViewProps) {
       if (link) {
         const game = await gameByLink(link, nicks.chesscom);
         const own = [nicks.chesscom, nicks.lichess].filter(Boolean).map((nick) => nick.toLowerCase());
-        return onGame(game, own.includes(game.black.name.toLowerCase()) ? 'b' : 'w');
+        return onGame(game, own.includes(game.black.name.toLowerCase()) ? 'b' : 'w', false);
       }
       setFound(null);
       const nick = query.trim();
@@ -78,7 +79,7 @@ export function FindView({ onGame, onPosition, reviewed }: FindViewProps) {
     try {
       setTextError(null);
       if (looksLikeFen(text)) onPosition(normalizeFen(text));
-      else onGame(gameFromPgn(text), 'w');
+      else onGame(gameFromPgn(text), 'w', false);
     } catch (reason) {
       setTextError((reason as Error).message);
     }
@@ -165,7 +166,7 @@ export function FindView({ onGame, onPosition, reviewed }: FindViewProps) {
                       type="button"
                       onClick={() => {
                         try {
-                          onGame(gameFromPgn(game.pgn), side);
+                          onGame(gameFromPgn(game.pgn), side, true);
                         } catch (reason) {
                           setError((reason as Error).message);
                         }

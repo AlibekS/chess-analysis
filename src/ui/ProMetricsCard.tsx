@@ -43,6 +43,7 @@ export function ProMetricsCard({ move, elo, message }: ProMetricsCardProps) {
   }
   const level = sharpnessLevel(pro.sharpness);
   const top = pro.amateurTopMoves;
+  const source = top[0]?.source ?? 'maia';
   // Сыгранный ход виден всегда, даже если любители его почти не находят.
   const rows = top.some((item) => item.uci === move.playedUci)
     ? top
@@ -52,7 +53,7 @@ export function ProMetricsCard({ move, elo, message }: ProMetricsCardProps) {
           uci: move.playedUci,
           san: move.playedSan,
           probability: pro.humanFindPct / 100,
-          source: top[0]!.source,
+          source,
         },
       ];
   return (
@@ -93,7 +94,7 @@ export function ProMetricsCard({ move, elo, message }: ProMetricsCardProps) {
         ))}
       </ul>
       <p class="muted small">
-        {SOURCE_RU[top[0]!.source]} для рейтинга {elo}. Зелёным отмечен лучший ход.
+        {SOURCE_RU[source]} для рейтинга {elo}. Зелёным отмечен лучший ход.
       </p>
     </section>
   );

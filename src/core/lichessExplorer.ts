@@ -43,11 +43,14 @@ export function parseExplorer(data: unknown, legalUci: string[]): ExplorerStats 
     entry.white + entry.draws + entry.black;
   const total = games(response as ExplorerResponse);
   const legal = new Set(legalUci);
+  // Партии, закончившиеся в самой позиции, и редкие ходы за пределами списка в сумму не входят:
+  // доли считаются от показанных ходов, чтобы вместе давать единицу.
+  const listed = response.moves.reduce((sum, move) => sum + games(move), 0);
   const share = new Map<string, number>();
   for (const move of response.moves) {
     const castling = CASTLING[move.uci];
     const uci = !legal.has(move.uci) && castling ? castling : move.uci;
-    if (total > 0 && legal.has(uci)) share.set(uci, games(move) / total);
+    if (listed > 0 && legal.has(uci)) share.set(uci, games(move) / listed);
   }
   return { total, share };
 }

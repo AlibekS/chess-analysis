@@ -61,11 +61,12 @@ export default defineConfig(({ mode }) => ({
                 'explorer.lichess.org',
                 // Портреты тренеров
                 'chesscomfiles.com',
+                'chess.com',
+                'api.chess.com',
                 // ИИ по личному ключу (необязательно)
                 'api.anthropic.com',
                 'generativelanguage.googleapis.com',
                 'localhost',
-                'api.chess.com',
                 'lichess.org',
               ],
               'run-at': 'document-idle',

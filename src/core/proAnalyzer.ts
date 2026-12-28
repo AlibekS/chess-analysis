@@ -1,6 +1,6 @@
 import { Chess } from 'chess.js';
 import { isTrueSacrifice } from './exchange';
-import { PROFILES, type GameAnalysis, type PositionEngine } from './gameAnalyzer';
+import { PROFILES, runPool, type GameAnalysis, type PositionEngine } from './gameAnalyzer';
 import { mergePredictions, MIN_GAMES, type LichessExplorer } from './lichessExplorer';
 import type { HumanQuery } from './maiaWorker';
 import {
@@ -85,15 +85,6 @@ function expectedHumanAccuracy(view: HumanView): number {
   return view.predictions.reduce(
     (sum, move) => sum + move.probability * moveAccuracy(lossOf(view, move.uci)),
     0,
-  );
-}
-
-async function runPool<T>(engines: PositionEngine[], items: T[], task: (engine: PositionEngine, item: T) => Promise<void>) {
-  let next = 0;
-  await Promise.all(
-    engines.map(async (engine) => {
-      while (next < items.length) await task(engine, items[next++]!);
-    }),
   );
 }
 

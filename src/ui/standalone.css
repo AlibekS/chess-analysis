@@ -90,6 +90,14 @@ main {
   background: #3a2623;
 }
 
+.count.busy {
+  background: #45753c;
+}
+
+main > .settings {
+  max-width: 560px;
+}
+
 /* Поиск */
 .find {
   display: grid;
